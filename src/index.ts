@@ -16,6 +16,7 @@ import { config, missingCredentials } from './config.js'
 import { runMigrations } from './db/migrate.js'
 import { closeDb } from './db/index.js'
 import { buildServer } from './server.js'
+import { startWorker } from './services/queue.js'
 
 /**
  * Print the startup banner.
@@ -77,6 +78,10 @@ async function main(): Promise<void> {
 
   printBanner(tables)
 
+  // The single queue worker. Concurrency of exactly one is the race-condition
+  // fix, so this is started once here and nowhere else.
+  const worker = startWorker((message) => app.log.warn(message))
+
   // ---------------------------------------------------------------------------
   // Graceful shutdown.
   //
@@ -96,6 +101,9 @@ async function main(): Promise<void> {
 
     console.log(`\n  ${signal} received — shutting down.`)
     try {
+      // Stop claiming new jobs before closing the database underneath the
+      // worker. Anything still pending survives in SQLite for the next boot.
+      worker.stop()
       await app.close()
       closeDb()
       console.log('  Server closed, database checkpointed. Bye.\n')

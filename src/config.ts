@@ -147,6 +147,18 @@ export const config = {
      * makes an unattended connector possible, so Phase 4 depends on it.
      */
     refreshToken: optional('ETSY_REFRESH_TOKEN'),
+
+    /**
+     * Shared secret guarding the Etsy webhook endpoint.
+     *
+     * Etsy publishes no webhook signing scheme, so this is a secret YOU invent
+     * and require in the X-Connector-Secret header — relevant when events
+     * reach you through a relay you control, or from the poller.
+     *
+     * Empty means the endpoint rejects everything. Failing closed is the only
+     * sane default for a URL that moves inventory.
+     */
+    webhookSecret: optional('ETSY_WEBHOOK_SECRET'),
     baseUrl: str('ETSY_BASE_URL', 'https://openapi.etsy.com/v3/application'),
 
     /**

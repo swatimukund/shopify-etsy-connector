@@ -14,6 +14,8 @@ import Fastify from 'fastify'
 import type { FastifyInstance } from 'fastify'
 import { config, missingCredentials } from './config.js'
 import { getDb, pingDb } from './db/index.js'
+import { registerWebhookRoutes } from './routes/webhooks.js'
+import { queueStats } from './services/queue.js'
 
 export function buildServer(): FastifyInstance {
   const app = Fastify({
@@ -102,6 +104,10 @@ export function buildServer(): FastifyInstance {
         path: config.db.path,
         rows: counts,
       },
+      // Queue health is the first place to look when something feels stuck:
+      // a growing 'pending' means the worker is behind, and any unresolved
+      // dead_letter row means a channel is out of sync right now.
+      queue: dbOk ? queueStats() : {},
       credentials: {
         configured: missing.length === 0,
         missing,
@@ -110,6 +116,8 @@ export function buildServer(): FastifyInstance {
       timestamp: new Date().toISOString(),
     }
   })
+
+  registerWebhookRoutes(app)
 
   return app
 }

@@ -19,7 +19,8 @@
     "shopify:auth": "tsx src/scripts/shopify-auth.ts",
     "list:shopify": "tsx src/scripts/list-shopify.ts",
     "list:etsy": "tsx src/scripts/list-etsy.ts",
-    "map:skus": "tsx src/scripts/map-skus.ts"
+    "map:skus": "tsx src/scripts/map-skus.ts",
+    "seed:stock": "tsx src/scripts/seed-stock.ts"
   },
   "dependencies": {
     "better-sqlite3": "^13.0.3",
