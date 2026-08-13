@@ -1,0 +1,205 @@
+/**
+ * channels/etsy.ts — reading the Etsy catalogue.
+ *
+ * WHY THIS COSTS MORE CALLS THAN THE SHOPIFY SIDE
+ *
+ * Etsy splits the data across two endpoints. The listings endpoint gives ids
+ * and titles but NOT per-variant SKUs, which live one level deeper inside each
+ * listing's inventory. So this is one call per page of listings, plus one call
+ * per listing.
+ *
+ * READ ONLY. The Phase 5 writer is the harder one — Etsy's update is a
+ * full-object PUT, so it must GET, change one number, and send everything else
+ * back untouched.
+ */
+
+import { config, etsyApiKeyHeader } from '../config.js'
+import { HttpError, requestJson, sleep } from '../lib/http.js'
+
+/** Etsy's maximum page size for listings. */
+const PAGE_SIZE = 100
+
+/**
+ * Gap between per-listing inventory calls.
+ *
+ * Etsy allows roughly 10 requests/second. 120ms keeps us near 8/s — under the
+ * ceiling with room to spare, because being throttled costs far more time than
+ * pacing does.
+ */
+const PACE_MS = 120
+
+function headers(): Record<string, string> {
+  return {
+    // Some Etsy apps need "keystring:shared_secret" here rather than the bare
+    // keystring; config decides based on whether a secret is configured.
+    'x-api-key': etsyApiKeyHeader(),
+    Authorization: `Bearer ${config.etsy.token}`,
+  }
+}
+
+/**
+ * Etsy's failures need translating, because its error text often names the
+ * wrong culprit — an expired token produces a complaint about the shared
+ * secret, since Etsy discards the dead Bearer header and falls back to
+ * app-level auth before objecting to *that* credential.
+ */
+async function get<T>(path: string, label: string): Promise<T> {
+  try {
+    return await requestJson<T>(`${config.etsy.baseUrl}${path}`, { headers: headers() }, { label })
+  } catch (err) {
+    if (err instanceof HttpError && err.status === 401) {
+      throw new Error(
+        'Etsy returned 401 — the access token has expired (they last 1 hour).\n' +
+          '  → npm run etsy:auth     then update ETSY_TOKEN in .env',
+      )
+    }
+    if (err instanceof HttpError && err.status === 403 && err.body.includes('Shared secret')) {
+      throw new Error(
+        'Etsy returned 403 — it did not accept the Bearer token.\n' +
+          '\n' +
+          '  Most likely the token EXPIRED. Etsy access tokens last 1 hour.\n' +
+          '    → npm run etsy:auth     then update ETSY_TOKEN in .env\n' +
+          '\n' +
+          '  If the token is fresh, check ETSY_SHARED_SECRET is set in .env —\n' +
+          '  some apps require "keystring:shared_secret" in the x-api-key header.',
+      )
+    }
+    if (err instanceof HttpError && err.status === 403 && err.body.includes('scope')) {
+      throw new Error(
+        `Etsy returned 403 — a scope is missing:\n  ${err.body}\n\n` +
+          '  Scopes are fixed when the token is issued, so a new token is needed:\n' +
+          `  add the scope to config.etsy.scopes, then → npm run etsy:auth`,
+      )
+    }
+    throw err
+  }
+}
+
+interface MeResponse {
+  user_id?: number
+  shop_id?: number
+}
+
+interface ShopsResponse {
+  results?: Array<{ shop_id: number; shop_name: string }>
+  shop_id?: number
+}
+
+interface ListingsPage {
+  count: number
+  results: Array<{ listing_id: number; title: string; quantity?: number }>
+}
+
+interface InventoryResponse {
+  products: Array<{
+    product_id: number
+    sku: string | null
+    offerings?: Array<{ quantity: number; is_enabled?: boolean }>
+  }>
+}
+
+export interface EtsyVariant {
+  /** Empty string when the variant has no SKU — unmappable. */
+  sku: string
+  listingId: number
+  productId: number
+  quantity: number | null
+  title: string
+}
+
+export interface EtsyCatalogue {
+  variants: EtsyVariant[]
+  shopId: number
+  listingCount: number
+  /** Listings whose inventory could not be read; recorded, not fatal. */
+  failed: Array<{ listing_id: number; title: string; error: string }>
+}
+
+/**
+ * Find the shop id without needing it configured.
+ *
+ * /users/me is the direct route but does not always include shop_id, so fall
+ * back to listing the user's shops. Both require the shops_r scope.
+ */
+async function resolveShopId(): Promise<number> {
+  const me = await get<MeResponse>('/users/me', 'etsy /users/me')
+  if (me.shop_id) return me.shop_id
+
+  if (!me.user_id) throw new Error('Etsy /users/me returned neither shop_id nor user_id')
+
+  const shops = await get<ShopsResponse>(`/users/${me.user_id}/shops`, 'etsy /users/{id}/shops')
+  const shopId = shops.results?.[0]?.shop_id ?? shops.shop_id
+  if (!shopId) throw new Error('Could not determine your Etsy shop id')
+  return shopId
+}
+
+export async function fetchEtsyCatalogue(
+  onProgress?: (message: string) => void,
+): Promise<EtsyCatalogue> {
+  const shopId = await resolveShopId()
+
+  // ---------------------------------------------------------------------------
+  // Pass 1 — every active listing.
+  //
+  // Etsy pages by offset, not cursor. That is theoretically racy (a listing
+  // added mid-read shifts the window), but it is the only option offered and
+  // the exposure is seconds.
+  // ---------------------------------------------------------------------------
+  const listings: ListingsPage['results'] = []
+  let offset = 0
+  let total = 0
+
+  for (;;) {
+    const page: ListingsPage = await get<ListingsPage>(
+      `/shops/${shopId}/listings/active?limit=${PAGE_SIZE}&offset=${offset}`,
+      'etsy listings',
+    )
+    total = page.count
+    listings.push(...page.results)
+    onProgress?.(`listings ${listings.length}/${total}`)
+
+    if (page.results.length === 0 || listings.length >= total) break
+    offset += PAGE_SIZE
+    await sleep(PACE_MS)
+  }
+
+  // ---------------------------------------------------------------------------
+  // Pass 2 — the SKUs, one call per listing.
+  // ---------------------------------------------------------------------------
+  const variants: EtsyVariant[] = []
+  const failed: EtsyCatalogue['failed'] = []
+
+  for (const [index, listing] of listings.entries()) {
+    onProgress?.(`inventory ${index + 1}/${listings.length}`)
+
+    try {
+      const inventory = await get<InventoryResponse>(
+        `/listings/${listing.listing_id}/inventory`,
+        `etsy inventory ${listing.listing_id}`,
+      )
+
+      for (const product of inventory.products) {
+        // A variant can carry several offerings; quantity lives on the first.
+        const offering = product.offerings?.[0]
+        variants.push({
+          sku: product.sku ?? '',
+          listingId: listing.listing_id,
+          productId: product.product_id,
+          quantity: offering?.quantity ?? null,
+          title: listing.title,
+        })
+      }
+    } catch (err) {
+      // One bad listing must not abandon the whole run.
+      failed.push({
+        listing_id: listing.listing_id,
+        title: listing.title,
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
+
+    await sleep(PACE_MS)
+  }
+
+  return { variants, shopId, listingCount: listings.length, failed }
+}

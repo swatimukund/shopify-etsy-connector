@@ -1,0 +1,115 @@
+/**
+ * server.ts — builds the Fastify app and registers routes.
+ *
+ * Deliberately split from index.ts: this file only *constructs* the server,
+ * it never starts listening. That separation means a test (or a later script)
+ * can build an app and fire fake requests at it via `app.inject()` without
+ * binding a real port.
+ *
+ * Right now there is exactly one route. Phase 3 adds the two webhook
+ * receivers, Phase 6 adds /status.
+ */
+
+import Fastify from 'fastify'
+import type { FastifyInstance } from 'fastify'
+import { config, missingCredentials } from './config.js'
+import { getDb, pingDb } from './db/index.js'
+
+export function buildServer(): FastifyInstance {
+  const app = Fastify({
+    // Fastify logs via pino (fast, structured JSON). pino-pretty reformats
+    // that JSON into readable colour for a human terminal — worth it locally,
+    // pointless once a host is collecting JSON logs, hence the conditional.
+    logger:
+      process.env['NODE_ENV'] === 'production'
+        ? { level: config.logLevel }
+        : {
+            level: config.logLevel,
+            transport: {
+              target: 'pino-pretty',
+              options: { translateTime: 'HH:MM:ss', ignore: 'pid,hostname' },
+            },
+          },
+
+    // Webhook signature verification (Phase 3) must hash the EXACT bytes the
+    // channel sent. Once Fastify parses JSON and you re-serialise it, key
+    // order and whitespace can shift and the HMAC no longer matches. So we
+    // keep the untouched raw body on the request now, rather than discovering
+    // the problem later.
+    //
+    // 1 MB cap: a large Shopify order payload is a few tens of KB, so this is
+    // generous while still refusing anything absurd.
+    bodyLimit: 1_048_576,
+  })
+
+  app.addContentTypeParser(
+    'application/json',
+    { parseAs: 'buffer' },
+    (req, body, done) => {
+      // Stash the raw bytes...
+      ;(req as { rawBody?: Buffer }).rawBody = body as Buffer
+      // ...then hand back the parsed object as normal.
+      try {
+        const text = (body as Buffer).toString('utf8')
+        done(null, text.length === 0 ? {} : JSON.parse(text))
+      } catch (err) {
+        done(err as Error, undefined)
+      }
+    },
+  )
+
+  /**
+   * GET /health — "is this thing on, and how far is setup?"
+   *
+   * Answers four questions at a glance:
+   *   1. Is the process up?
+   *   2. Can it read the database?
+   *   3. Is the kill switch off (shadow mode) or on (live writes)?
+   *   4. Which credentials are still blank?
+   *
+   * It reports the NAMES of missing credentials, never any value. A health
+   * endpoint that leaked a token would be a nasty own goal.
+   */
+  app.get('/health', async (_req, reply) => {
+    const dbOk = pingDb()
+    const missing = missingCredentials()
+
+    let counts: Record<string, number> = {}
+    if (dbOk) {
+      const db = getDb()
+      const countOf = (table: string) =>
+        (db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n
+      counts = {
+        sku_map: countOf('sku_map'),
+        stock: countOf('stock'),
+        events: countOf('events'),
+        sync_log: countOf('sync_log'),
+        jobs: countOf('jobs'),
+        dead_letter: countOf('dead_letter'),
+      }
+    }
+
+    const healthy = dbOk
+    reply.code(healthy ? 200 : 503)
+
+    return {
+      status: healthy ? 'ok' : 'degraded',
+      // The headline. Until Phase 4 this must always read "shadow".
+      mode: config.syncEnabled ? 'LIVE — writes enabled' : 'shadow — no writes',
+      syncEnabled: config.syncEnabled,
+      database: {
+        ok: dbOk,
+        path: config.db.path,
+        rows: counts,
+      },
+      credentials: {
+        configured: missing.length === 0,
+        missing,
+      },
+      uptimeSeconds: Math.round(process.uptime()),
+      timestamp: new Date().toISOString(),
+    }
+  })
+
+  return app
+}

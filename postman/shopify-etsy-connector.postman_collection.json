@@ -1,0 +1,595 @@
+{
+  "info": {
+    "name": "Shopify ⇄ Etsy connector — Phase 1 recon",
+    "description": "Read-only probes against both APIs. NOTHING here writes.\n\nRun the requests in order — each one answers a question the next depends on, and the test scripts auto-fill collection variables (shop id, location id, listing id) as they go.\n\nSecrets live in the ENVIRONMENT (see local.postman_environment.example.json), never in this file. This file is committed to git.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "shopify_api_version",
+      "value": "2026-04",
+      "description": "Keep in sync with config.shopify.apiVersion in src/config.ts."
+    },
+    {
+      "key": "shopify_location_id",
+      "value": "",
+      "description": "Auto-filled by the Locations request. Shopify needs this to read or set inventory."
+    },
+    {
+      "key": "etsy_user_id",
+      "value": "",
+      "description": "Auto-filled by 'Who am I'."
+    },
+    {
+      "key": "etsy_shop_id",
+      "value": "",
+      "description": "Auto-filled by 'Who am I'."
+    },
+    {
+      "key": "etsy_listing_id",
+      "value": "",
+      "description": "Auto-filled by 'Active listings' — the first listing found."
+    }
+  ],
+  "item": [
+    {
+      "name": "Shopify",
+      "description": "Auth is a single header: X-Shopify-Access-Token. No OAuth dance for a custom app — the token from the Admin UI is used directly.",
+      "item": [
+        {
+          "name": "1. Auth check — GET /shop.json",
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "X-Shopify-Access-Token", "value": "{{shopify_token}}" },
+              { "key": "Accept", "value": "application/json" }
+            ],
+            "url": {
+              "raw": "https://{{shopify_store}}/admin/api/{{shopify_api_version}}/shop.json",
+              "protocol": "https",
+              "host": ["{{shopify_store}}"],
+              "path": ["admin", "api", "{{shopify_api_version}}", "shop.json"]
+            },
+            "description": "The cheapest possible 'is my token real?' check. Returns your shop's name, currency and timezone.\n\n401 = bad or revoked token.\n404 = wrong store domain.\n403 = token is valid but lacks the scope."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 — Shopify token is valid', function () {",
+                  "  pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "if (pm.response.code === 200) {",
+                  "  const shop = pm.response.json().shop || {};",
+                  "  console.log('Shop:', shop.name, '| currency:', shop.currency, '| tz:', shop.iana_timezone);",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "1b. Which scopes does this token have?",
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "X-Shopify-Access-Token", "value": "{{shopify_token}}" },
+              { "key": "Accept", "value": "application/json" }
+            ],
+            "url": {
+              "raw": "https://{{shopify_store}}/admin/oauth/access_scopes.json",
+              "protocol": "https",
+              "host": ["{{shopify_store}}"],
+              "path": ["admin", "oauth", "access_scopes.json"]
+            },
+            "description": "Asks the token to describe itself: exactly which permissions were granted.\n\nEssential if you obtained the token through the manual OAuth exchange, because the scopes you get are whatever you put in the authorize URL — a typo there produces a perfectly valid token that quietly can't do the job.\n\nFar better to find a missing scope here than to hit a 403 midway through Phase 1. Changing scopes means re-authorising, which invalidates the current token.\n\nNote this path has no API version in it — /admin/oauth/ sits outside the versioned API."
+            },
+            "event": [
+              {
+                "listen": "test",
+                "script": {
+                  "type": "text/javascript",
+                  "exec": [
+                    "pm.test('200 — token can describe itself', function () {",
+                    "  pm.response.to.have.status(200);",
+                    "});",
+                    "",
+                    "if (pm.response.code === 200) {",
+                    "  const granted = (pm.response.json().access_scopes || [])",
+                    "    .map(function (s) { return s.handle; });",
+                    "  console.log('Granted scopes:', granted.join(', ') || '(none)');",
+                    "",
+                    "  const needed = ['read_products', 'read_orders', 'read_inventory', 'write_inventory', 'read_locations'];",
+                    "  const missing = needed.filter(function (s) { return granted.indexOf(s) === -1; });",
+                    "",
+                    "  if (missing.length === 0) {",
+                    "    console.log('All five required scopes present.');",
+                    "  } else {",
+                    "    console.warn('MISSING scopes:', missing.join(', '));",
+                    "    console.warn('Re-authorise with these included — note that issues a NEW token.');",
+                    "  }",
+                    "",
+                    "  pm.test('has all four required scopes', function () {",
+                    "    pm.expect(missing, 'missing scopes').to.be.an('array').that.is.empty;",
+                    "  });",
+                    "}"
+                  ]
+                }
+              }
+            ]
+        },
+        {
+          "name": "2. Locations — GET /locations.json",
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "X-Shopify-Access-Token", "value": "{{shopify_token}}" },
+              { "key": "Accept", "value": "application/json" }
+            ],
+            "url": {
+              "raw": "https://{{shopify_store}}/admin/api/{{shopify_api_version}}/locations.json",
+              "protocol": "https",
+              "host": ["{{shopify_store}}"],
+              "path": ["admin", "api", "{{shopify_api_version}}", "locations.json"]
+            },
+            "description": "Shopify inventory is per-LOCATION. Setting a quantity needs both an inventory_item_id and a location_id — this is where the second one comes from.\n\nMost single-shop setups have exactly one location. If you see several, you must decide which one the connector owns (that value becomes sku_map.shopify_location_id).\n\nRequires: read_locations — NOT read_inventory, and it is not covered by it either. A token without it gets: 'This action requires merchant approval for read_locations scope.'\n\nIf you'd rather not re-authorise just for this, you can read the id straight from your admin: Settings > Locations > click the location, and it's the number at the end of the URL. Only the connector's WRITES need the scope-gated ids; discovering them once by hand is legitimate."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 — can read locations', function () {",
+                  "  pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "if (pm.response.code === 200) {",
+                  "  const locations = pm.response.json().locations || [];",
+                  "  console.log('Locations found:', locations.length);",
+                  "  locations.forEach(function (l) {",
+                  "    console.log('  ', l.id, '-', l.name, l.active ? '(active)' : '(INACTIVE)');",
+                  "  });",
+                  "  if (locations.length > 0) {",
+                  "    pm.collectionVariables.set('shopify_location_id', String(locations[0].id));",
+                  "    console.log('Saved shopify_location_id =', locations[0].id);",
+                  "  }",
+                  "  if (locations.length > 1) {",
+                  "    console.warn('More than one location — confirm which one the connector should own.');",
+                  "  }",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "3. Products + SKUs (GraphQL)",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "X-Shopify-Access-Token", "value": "{{shopify_token}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "url": {
+              "raw": "https://{{shopify_store}}/admin/api/{{shopify_api_version}}/graphql.json",
+              "protocol": "https",
+              "host": ["{{shopify_store}}"],
+              "path": ["admin", "api", "{{shopify_api_version}}", "graphql.json"]
+            },
+            "body": {
+              "mode": "graphql",
+              "graphql": {
+                "query": "{\n  products(first: 5) {\n    edges {\n      node {\n        id\n        title\n        status\n        variants(first: 10) {\n          edges {\n            node {\n              id\n              sku\n              inventoryQuantity\n              inventoryItem { id }\n            }\n          }\n        }\n      }\n    }\n  }\n}",
+                "variables": "{}"
+              }
+            },
+            "description": "The three fields Phase 1 actually needs, in one call: sku, inventoryItem.id, and the current quantity.\n\nGraphQL rather than REST /products.json deliberately — Shopify has been retiring the REST product endpoints, and GraphQL is the supported path going forward. Request 3b tries REST so you can see for yourself whether it still answers on this API version.\n\nNote the ids come back as GIDs ('gid://shopify/InventoryItem/123'). The numeric tail is what the REST inventory endpoints want — worth noticing now, because it bites in Phase 4.\n\nWATCH OUT: GraphQL returns HTTP 200 even when the query failed. Always look at the 'errors' key, which the test script below does.\n\nRequires: read_products, read_inventory."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 — GraphQL endpoint reachable', function () {",
+                  "  pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "// Shopify GraphQL answers 200 with an errors array on failure —",
+                  "// a status-only check would call a scope error a success.",
+                  "pm.test('no GraphQL errors', function () {",
+                  "  const body = pm.response.json();",
+                  "  if (body.errors) { console.error(JSON.stringify(body.errors, null, 2)); }",
+                  "  pm.expect(body.errors, 'GraphQL errors').to.be.undefined;",
+                  "});",
+                  "",
+                  "const body = pm.response.json();",
+                  "const products = ((body.data || {}).products || {}).edges || [];",
+                  "console.log('Products returned:', products.length);",
+                  "let missingSku = 0;",
+                  "products.forEach(function (p) {",
+                  "  (p.node.variants.edges || []).forEach(function (v) {",
+                  "    const sku = v.node.sku || '(NO SKU)';",
+                  "    if (!v.node.sku) { missingSku++; }",
+                  "    console.log('  ', sku, '| qty', v.node.inventoryQuantity, '|', v.node.inventoryItem.id);",
+                  "  });",
+                  "});",
+                  "if (missingSku > 0) {",
+                  "  console.warn(missingSku + ' variant(s) have NO SKU — those can never be mapped. Fix in Shopify before Phase 2.');",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "3b. Products (REST) — may be retired",
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "X-Shopify-Access-Token", "value": "{{shopify_token}}" },
+              { "key": "Accept", "value": "application/json" }
+            ],
+            "url": {
+              "raw": "https://{{shopify_store}}/admin/api/{{shopify_api_version}}/products.json?limit=5",
+              "protocol": "https",
+              "host": ["{{shopify_store}}"],
+              "path": ["admin", "api", "{{shopify_api_version}}", "products.json"],
+              "query": [{ "key": "limit", "value": "5" }]
+            },
+            "description": "Kept as an experiment, not as the plan. Shopify has been moving products off REST, so on a recent API version this may 404 or warn.\n\nWhichever way it answers is useful information: it tells us which style Phase 1 should be written in. Read the response headers — deprecation notices show up there."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "console.log('Status:', pm.response.code);",
+                  "const deprecated = pm.response.headers.get('X-Shopify-API-Deprecated-Reason');",
+                  "if (deprecated) { console.warn('DEPRECATION:', deprecated); }",
+                  "if (pm.response.code === 404) {",
+                  "  console.warn('REST products is gone on this API version — use the GraphQL request instead.');",
+                  "}",
+                  "// No hard assertion: this request exists to discover the answer, not to pass."
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "4. Inventory levels at location",
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "X-Shopify-Access-Token", "value": "{{shopify_token}}" },
+              { "key": "Accept", "value": "application/json" }
+            ],
+            "url": {
+              "raw": "https://{{shopify_store}}/admin/api/{{shopify_api_version}}/inventory_levels.json?location_ids={{shopify_location_id}}&limit=10",
+              "protocol": "https",
+              "host": ["{{shopify_store}}"],
+              "path": ["admin", "api", "{{shopify_api_version}}", "inventory_levels.json"],
+              "query": [
+                { "key": "location_ids", "value": "{{shopify_location_id}}" },
+                { "key": "limit", "value": "10" }
+              ]
+            },
+            "description": "The read that mirrors the write you'll do in Phase 4. Same shape of data, same ids — but GET.\n\nDepends on shopify_location_id — filled automatically by request 2, or set by hand from the admin URL if you lack read_locations.\n\nRequires: read_inventory (plus a valid location id)."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('shopify_location_id')) {",
+                  "  console.warn('shopify_location_id is empty — run the Locations request first.');",
+                  "}",
+                  "",
+                  "pm.test('200 — can read inventory levels', function () {",
+                  "  pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "if (pm.response.code === 200) {",
+                  "  const levels = pm.response.json().inventory_levels || [];",
+                  "  console.log('Inventory levels:', levels.length);",
+                  "  levels.forEach(function (l) {",
+                  "    console.log('   item', l.inventory_item_id, '=', l.available);",
+                  "  });",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "5. Rate limit — read the budget",
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "X-Shopify-Access-Token", "value": "{{shopify_token}}" },
+              { "key": "Accept", "value": "application/json" }
+            ],
+            "url": {
+              "raw": "https://{{shopify_store}}/admin/api/{{shopify_api_version}}/shop.json",
+              "protocol": "https",
+              "host": ["{{shopify_store}}"],
+              "path": ["admin", "api", "{{shopify_api_version}}", "shop.json"]
+            },
+            "description": "Same call as request 1, but here you're looking at a HEADER rather than the body.\n\nX-Shopify-Shop-Api-Call-Limit reads like '3/40' — calls used out of the bucket size. Phase 1 has to paginate a whole catalogue, so knowing where the ceiling is (and that 429 means back off) is the point of this request."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const limit = pm.response.headers.get('X-Shopify-Shop-Api-Call-Limit');",
+                  "console.log('REST call limit (used/bucket):', limit || '(header absent)');",
+                  "const retryAfter = pm.response.headers.get('Retry-After');",
+                  "if (retryAfter) { console.warn('Retry-After:', retryAfter, '- you are being throttled'); }"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Etsy",
+      "description": "Etsy needs TWO credentials on most calls:\n  x-api-key: your app's keystring\n  Authorization: Bearer <oauth token>\n\nStart with the ping — it needs only the key, so it works before you have done any OAuth. See postman/README.md for getting the token via PKCE.",
+      "item": [
+        {
+          "name": "1. Ping — API key only (no OAuth needed)",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "x-api-key", "value": "{{etsy_api_key}}" }],
+            "url": {
+              "raw": "https://openapi.etsy.com/v3/application/openapi-ping",
+              "protocol": "https",
+              "host": ["openapi", "etsy", "com"],
+              "path": ["v3", "application", "openapi-ping"]
+            },
+            "description": "START HERE for Etsy. The only endpoint that needs nothing but the API key, so it isolates 'is my key good?' from 'is my OAuth good?' — two failures that otherwise look identical.\n\n200 = key is valid.\n401/403 = key is wrong, or the app isn't approved yet."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 — Etsy API key is valid', function () {",
+                  "  pm.response.to.have.status(200);",
+                  "});",
+                  "if (pm.response.code !== 200) {",
+                  "  console.error('Ping failed. Check ETSY_API_KEY (the keystring) and that your app is approved.');",
+                  "  console.error(pm.response.text());",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "2. Who am I — GET /users/me",
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "x-api-key", "value": "{{etsy_api_key}}" },
+              { "key": "Authorization", "value": "Bearer {{etsy_token}}" }
+            ],
+            "url": {
+              "raw": "https://openapi.etsy.com/v3/application/users/me",
+              "protocol": "https",
+              "host": ["openapi", "etsy", "com"],
+              "path": ["v3", "application", "users", "me"]
+            },
+            "description": "The first call that needs a real OAuth token — so it proves the PKCE flow worked, and hands back your user_id and shop_id.\n\n401 = token missing, malformed, or EXPIRED. Etsy access tokens die after 1 hour; if this worked earlier today and 401s now, that's why, and it's exactly the reason a refresh-token store is required before Phase 4.\n\nAn Etsy token looks like '12345678.abcdef...' — the part before the dot is your user id."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 — Etsy OAuth token is valid', function () {",
+                  "  pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "if (pm.response.code === 401) {",
+                  "  console.error('401 — token is absent, malformed, or expired (Etsy tokens last 1 hour).');",
+                  "}",
+                  "",
+                  "if (pm.response.code === 200) {",
+                  "  const me = pm.response.json();",
+                  "  console.log('Etsy identity:', JSON.stringify(me));",
+                  "  if (me.user_id) {",
+                  "    pm.collectionVariables.set('etsy_user_id', String(me.user_id));",
+                  "  }",
+                  "  if (me.shop_id) {",
+                  "    pm.collectionVariables.set('etsy_shop_id', String(me.shop_id));",
+                  "    console.log('Saved etsy_shop_id =', me.shop_id);",
+                  "  } else {",
+                  "    console.warn('No shop_id here — get it from the Shop request below.');",
+                  "  }",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "3. My shop — GET /users/{user_id}/shops",
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "x-api-key", "value": "{{etsy_api_key}}" },
+              { "key": "Authorization", "value": "Bearer {{etsy_token}}" }
+            ],
+            "url": {
+              "raw": "https://openapi.etsy.com/v3/application/users/{{etsy_user_id}}/shops",
+              "protocol": "https",
+              "host": ["openapi", "etsy", "com"],
+              "path": ["v3", "application", "users", "{{etsy_user_id}}", "shops"]
+            },
+            "description": "Fallback for the shop_id when /users/me doesn't include one. Depends on request 2 having filled etsy_user_id."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "  const body = pm.response.json();",
+                  "  const shop = body.results ? body.results[0] : body;",
+                  "  if (shop && shop.shop_id) {",
+                  "    pm.collectionVariables.set('etsy_shop_id', String(shop.shop_id));",
+                  "    console.log('Shop:', shop.shop_name, '| id', shop.shop_id);",
+                  "  }",
+                  "} else {",
+                  "  console.log('Status', pm.response.code, pm.response.text());",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "4. Active listings — SKUs live here",
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "x-api-key", "value": "{{etsy_api_key}}" },
+              { "key": "Authorization", "value": "Bearer {{etsy_token}}" }
+            ],
+            "url": {
+              "raw": "https://openapi.etsy.com/v3/application/shops/{{etsy_shop_id}}/listings/active?limit=5",
+              "protocol": "https",
+              "host": ["openapi", "etsy", "com"],
+              "path": ["v3", "application", "shops", "{{etsy_shop_id}}", "listings", "active"],
+              "query": [{ "key": "limit", "value": "5" }]
+            },
+            "description": "Your live listings, and the source of etsy_listing_id for sku_map.\n\nNote what is NOT here: the quantity and SKU of each variant. Etsy keeps those one level deeper, in the listing's inventory — which is the next request. That two-step is why the Etsy side of Phase 1 costs more API calls than the Shopify side.\n\nRequires scope: listings_r."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 — can read listings', function () {",
+                  "  pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "if (pm.response.code === 200) {",
+                  "  const body = pm.response.json();",
+                  "  const results = body.results || [];",
+                  "  console.log('Active listings:', body.count, '| returned:', results.length);",
+                  "  results.forEach(function (l) {",
+                  "    console.log('  ', l.listing_id, '-', l.title, '| qty', l.quantity);",
+                  "  });",
+                  "  if (results.length > 0) {",
+                  "    pm.collectionVariables.set('etsy_listing_id', String(results[0].listing_id));",
+                  "    console.log('Saved etsy_listing_id =', results[0].listing_id);",
+                  "  }",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "5. Listing inventory — SKU + quantity + product_id",
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "x-api-key", "value": "{{etsy_api_key}}" },
+              { "key": "Authorization", "value": "Bearer {{etsy_token}}" }
+            ],
+            "url": {
+              "raw": "https://openapi.etsy.com/v3/application/listings/{{etsy_listing_id}}/inventory",
+              "protocol": "https",
+              "host": ["openapi", "etsy", "com"],
+              "path": ["v3", "application", "listings", "{{etsy_listing_id}}", "inventory"],
+              "query": []
+            },
+            "description": "THE MOST IMPORTANT REQUEST IN THIS COLLECTION. Look at the response closely.\n\nIt gives you the last two ids for sku_map: product_id and the sku, plus offerings[].quantity.\n\nBut the real lesson is the SHAPE. In Phase 5 you update quantity by PUTting this ENTIRE object back with one number changed. Everything you see here — every offering, price, property_value — has to be sent back unmodified. Anything you drop, you erase from a live listing.\n\nSo read this response as the thing you will one day have to reproduce byte-for-byte, minus one integer.\n\nRequires scope: listings_r."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 — can read listing inventory', function () {",
+                  "  pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "if (pm.response.code === 200) {",
+                  "  const products = pm.response.json().products || [];",
+                  "  console.log('Variants (products) on this listing:', products.length);",
+                  "  products.forEach(function (p) {",
+                  "    const offering = (p.offerings || [])[0] || {};",
+                  "    console.log('   product_id', p.product_id, '| sku', p.sku || '(NO SKU)', '| qty', offering.quantity);",
+                  "  });",
+                  "  const noSku = products.filter(function (p) { return !p.sku; }).length;",
+                  "  if (noSku > 0) {",
+                  "    console.warn(noSku + ' variant(s) have NO SKU — unmappable. Fix in Etsy before Phase 2.');",
+                  "  }",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "6. Recent orders (receipts)",
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "x-api-key", "value": "{{etsy_api_key}}" },
+              { "key": "Authorization", "value": "Bearer {{etsy_token}}" }
+            ],
+            "url": {
+              "raw": "https://openapi.etsy.com/v3/application/shops/{{etsy_shop_id}}/receipts?limit=3",
+              "protocol": "https",
+              "host": ["openapi", "etsy", "com"],
+              "path": ["v3", "application", "shops", "{{etsy_shop_id}}", "receipts"],
+              "query": [{ "key": "limit", "value": "3" }]
+            },
+            "description": "A preview of Phase 3. When an ORDER_PAID webhook fires, it carries a resource_url you call back to — and this is roughly the payload that comes back.\n\nWorth running now to see where the SKU sits inside a real order, since that path is what Flow A has to walk.\n\nRequires scope: transactions_r."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "  const results = pm.response.json().results || [];",
+                  "  console.log('Receipts returned:', results.length);",
+                  "  results.forEach(function (r) {",
+                  "    console.log('  receipt', r.receipt_id, '|', r.status);",
+                  "    (r.transactions || []).forEach(function (t) {",
+                  "      console.log('     listing', t.listing_id, '| product', t.product_id, '| sku', t.sku, '| qty', t.quantity);",
+                  "    });",
+                  "  });",
+                  "} else {",
+                  "  console.log('Status', pm.response.code, '— needs transactions_r scope.');",
+                  "  console.log(pm.response.text());",
+                  "}"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "compilerOptions": {
+    // Node 26 understands modern JS natively, so we don't down-level anything.
+    "target": "ES2023",
+    "lib": ["ES2023"],
+
+    // "nodenext" makes TypeScript follow Node's real ESM rules. Because
+    // package.json says "type": "module", every relative import must end in
+    // ".js" — even though the file on disk is ".ts". That looks wrong the
+    // first time you see it; it's correct. You are importing the *output*.
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+
+    "rootDir": "src",
+    "outDir": "dist",
+
+    // The whole reason TypeScript is here: catch a malformed Shopify/Etsy
+    // payload at compile time instead of at 2am. Don't loosen these.
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "exactOptionalPropertyTypes": true,
+
+    "esModuleInterop": true,
+    "resolveJsonModule": true,
+    "forceConsistentCasingInFileNames": true,
+    "skipLibCheck": true,
+    "sourceMap": true,
+    "declaration": false
+  },
+  "include": ["src/**/*.ts"],
+  "exclude": ["node_modules", "dist"]
+}

@@ -1,0 +1,23 @@
+node_modules/
+dist/
+
+# Secrets. .env holds live Shopify/Etsy tokens — it must never be committed.
+# .env.example is the committed template.
+.env
+.env.*
+!.env.example
+
+# The SQLite database and its WAL sidecar files. This is *your* data, not code.
+# It also contains order payloads in the events table, so keep it out of git.
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Postman environments hold the same tokens .env does — an export includes the
+# values. The collection itself is safe (variables only) and is committed.
+postman/*.postman_environment.json
+!postman/*.example.json
+
+.DS_Store
+*.log
