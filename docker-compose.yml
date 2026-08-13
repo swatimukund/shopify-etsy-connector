@@ -1,0 +1,56 @@
+# docker-compose.yml — how the connector runs on the VPS.
+#
+# THE VOLUME IS THE IMPORTANT LINE
+#
+# ./data on the host is mounted at /data in the container, where
+# DATABASE_PATH points. Every deploy replaces the image; the volume survives.
+#
+# Without it you would lose sync_log and events on each deploy. The stock table
+# could be rebuilt from the channels by a reconciliation run, but the audit
+# trail and the idempotency memory cannot — and losing the latter means every
+# webhook a channel retries would be treated as a fresh sale.
+
+services:
+  app:
+    build: .
+    # Named so `docker compose logs app` is predictable across deploys.
+    container_name: shopify-etsy-connector
+
+    # Written by the deploy workflow from GitHub secrets. It holds every
+    # credential, so it is never committed and never baked into the image.
+    env_file:
+      - .env
+
+    environment:
+      # These override anything in .env, deliberately.
+      #
+      # HOST must be 0.0.0.0 inside a container: 127.0.0.1 would accept only
+      # connections originating within the container itself, so the port
+      # mapping below would appear to do nothing.
+      HOST: 0.0.0.0
+      PORT: 3000
+      NODE_ENV: production
+      DATABASE_PATH: /data/connector.db
+
+    volumes:
+      # Persistent SQLite. Back this directory up — WAL mode means it is safe
+      # to copy while the connector is running.
+      - ./data:/data
+
+    ports:
+      # Bound to localhost on the VPS, not 0.0.0.0, so the connector is not
+      # directly exposed to the internet. Put a reverse proxy (Caddy, nginx)
+      # in front to terminate TLS — webhooks require HTTPS, and channel
+      # credentials should never travel in the clear.
+      - "127.0.0.1:3000:3000"
+
+    # Survive a VPS reboot without you logging in to start it.
+    restart: unless-stopped
+
+    logging:
+      driver: json-file
+      options:
+        # Cap the logs. A connector left running for months on a small VPS can
+        # otherwise fill the disk, which takes the whole box down.
+        max-size: "10m"
+        max-file: "3"

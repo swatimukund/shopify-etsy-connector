@@ -1,0 +1,94 @@
+# ci.yml — does the code still compile and build?
+#
+# Runs on every push and pull request to master and develop. Needs no secrets,
+# because it never talks to Shopify or Etsy — it only type-checks and builds.
+#
+# The build step matters more than it looks: `npm run dev` runs TypeScript
+# directly through tsx, so a problem that only appears in the compiled output
+# (a missing non-.ts asset, for instance) stays invisible until you deploy.
+# Building here catches that on every push instead.
+
+name: CI
+
+on:
+  push:
+    branches: [master, develop]
+  pull_request:
+    branches: [master, develop]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Typecheck and build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      # Installs exactly the lockfile rather than resolving fresh versions, so
+      # CI tests the same dependency tree the VPS will run.
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+
+      # tsc compiles .ts and ignores everything else, so schema.sql only
+      # reaches dist/ because the build script copies it. If that copy is ever
+      # dropped, the server crashes on boot looking for its migrations — and
+      # this assertion fails here instead, where it is cheap.
+      - name: Verify migrations shipped with the build
+        run: |
+          if [[ ! -f dist/db/schema.sql ]]; then
+            echo "dist/db/schema.sql is missing — the build would crash on boot."
+            exit 1
+          fi
+          echo "schema.sql present in build output."
+
+      # Boots the compiled server against a throwaway database and checks that
+      # /health answers. No credentials needed: the server is designed to start
+      # without them so you can watch setup progress.
+      - name: Smoke test the built server
+        env:
+          DATABASE_PATH: /tmp/ci-connector.db
+          PORT: 3999
+          HOST: 127.0.0.1
+          LOG_LEVEL: silent
+        run: |
+          node dist/index.js &
+          SERVER_PID=$!
+
+          for attempt in {1..15}; do
+            if curl -sf "http://127.0.0.1:3999/health" > /tmp/health.json; then
+              echo "Server responded."
+              break
+            fi
+            sleep 1
+          done
+
+          kill "$SERVER_PID" 2>/dev/null || true
+
+          if [[ ! -s /tmp/health.json ]]; then
+            echo "Server never answered /health."
+            exit 1
+          fi
+
+          cat /tmp/health.json
+
+          # The kill switch must default to off. A change that flips it on by
+          # accident would be a very expensive thing to discover in production.
+          if grep -q '"syncEnabled":true' /tmp/health.json; then
+            echo "SYNC_ENABLED defaulted to TRUE — refusing to pass."
+            exit 1
+          fi
+          echo "Kill switch defaults to off, as expected."

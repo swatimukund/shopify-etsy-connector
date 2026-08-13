@@ -1,0 +1,291 @@
+# deploy.yml — ship the connector to a VPS over SSH and run it with Docker.
+#
+# Adapted from the couple-outfit-configurator workflow, with three changes this
+# project forces:
+#
+#   1. SQLite needs a PERSISTENT VOLUME. The image is replaced on every deploy;
+#      sync_log and events cannot be rebuilt from the channels, so the database
+#      lives in ./data on the host, mounted into the container.
+#
+#   2. The app needs CREDENTIALS AT RUNTIME. They are written to .env on the
+#      VPS from GitHub secrets, never committed and never baked into an image.
+#
+#   3. The KILL SWITCH must survive deployment. SYNC_ENABLED defaults to false
+#      here, so a deploy can never silently start writing to live shops.
+#
+# Trigger: pushes to master, or run it by hand from the Actions tab.
+#
+# NOTE ON PHASING: deployment is Phase 7 in the build plan. Deploying earlier
+# is safe precisely because of shadow mode — but until you flip SYNC_ENABLED,
+# a deployed connector observes and logs rather than syncing.
+
+name: Deploy connector to VPS
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+
+# Two deploys racing each other would fight over the same directory. This
+# queues them instead.
+concurrency:
+  group: deploy-vps
+  cancel-in-progress: false
+
+jobs:
+  # Never deploy something that does not compile. This duplicates CI on
+  # purpose: a deploy triggered manually must not skip the check.
+  verify:
+    name: Typecheck and build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - name: Verify migrations shipped
+        run: test -f dist/db/schema.sql || (echo "schema.sql missing from build" && exit 1)
+
+  deploy:
+    name: Deploy
+    needs: verify
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # Fail early with a readable list rather than midway through with an
+      # opaque SSH error.
+      - name: Validate deployment secrets
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USERNAME: ${{ secrets.VPS_USERNAME }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          SSH: ${{ secrets.SSH }}
+        run: |
+          missing=()
+          [[ -z "$VPS_HOST" ]] && missing+=("VPS_HOST")
+          if [[ -z "$VPS_SSH_KEY" && -z "$SSH" ]]; then
+            missing+=("VPS_SSH_KEY or SSH")
+          fi
+
+          if (( ${#missing[@]} > 0 )); then
+            echo "Missing required secrets: ${missing[*]}"
+            exit 1
+          fi
+
+          DEPLOY_USER="${VPS_USERNAME:-root}"
+          echo "Deployment target: ${DEPLOY_USER}@${VPS_HOST}:${VPS_PORT:-22}"
+
+      # Separately, warn loudly if the app credentials are absent. The deploy
+      # still proceeds — a connector with no credentials boots fine and reports
+      # what it is missing on /health — but silence here would be confusing.
+      - name: Check application credentials
+        env:
+          SHOPIFY_TOKEN: ${{ secrets.SHOPIFY_TOKEN }}
+          ETSY_API_KEY: ${{ secrets.ETSY_API_KEY }}
+        run: |
+          if [[ -z "$SHOPIFY_TOKEN" || -z "$ETSY_API_KEY" ]]; then
+            echo "::warning::Channel credentials are not fully configured."
+            echo "::warning::The connector will boot and serve /health, but cannot reach the channels."
+          else
+            echo "Channel credentials present."
+          fi
+
+      - name: Wait for SSH endpoint (retry)
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_PORT: ${{ secrets.VPS_PORT || 22 }}
+        run: |
+          for attempt in {1..6}; do
+            echo "Checking SSH reachability (attempt ${attempt}/6) to ${VPS_HOST}:${VPS_PORT}"
+            if timeout 5 bash -c "</dev/tcp/${VPS_HOST}/${VPS_PORT}" 2>/dev/null; then
+              echo "SSH endpoint is reachable."
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "SSH endpoint is not reachable after retries."
+          exit 1
+
+      - name: Ensure deploy and data directories exist
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USERNAME || 'root' }}
+          key: ${{ secrets.VPS_SSH_KEY || secrets.SSH }}
+          passphrase: ${{ secrets.VPS_SSH_PASSPHRASE }}
+          port: ${{ secrets.VPS_PORT || 22 }}
+          timeout: 60s
+          script: |
+            # data/ holds the SQLite database and must OUTLIVE every deploy.
+            # Creating it here means the very first deploy has somewhere to put
+            # it, and later deploys leave the existing one untouched.
+            mkdir -p ${{ secrets.DEPLOY_PATH || '/opt/shopify-etsy-connector' }}/data
+
+      - name: Upload files to VPS
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USERNAME || 'root' }}
+          key: ${{ secrets.VPS_SSH_KEY || secrets.SSH }}
+          passphrase: ${{ secrets.VPS_SSH_PASSPHRASE }}
+          port: ${{ secrets.VPS_PORT || 22 }}
+          timeout: 120s
+          # Only what the image needs to build. Note data/ and .env are absent:
+          # one must never be overwritten, the other never leaves your machine.
+          source: "src/**,package.json,package-lock.json,tsconfig.json,Dockerfile,docker-compose.yml,.dockerignore"
+          target: ${{ secrets.DEPLOY_PATH || '/opt/shopify-etsy-connector' }}
+          overwrite: true
+
+      # Credentials are passed as environment variables to the remote script
+      # rather than interpolated into it, so they never appear in a rendered
+      # command. GitHub also masks secret values in logs.
+      - name: Write .env on the VPS
+        uses: appleboy/ssh-action@v1.2.0
+        env:
+          # THE KILL SWITCH. Defaults to false when the secret is unset, so
+          # writes stay off unless you deliberately set SYNC_ENABLED to "true".
+          SYNC_ENABLED: ${{ secrets.SYNC_ENABLED || 'false' }}
+
+          SHOPIFY_STORE: ${{ secrets.SHOPIFY_STORE }}
+          SHOPIFY_TOKEN: ${{ secrets.SHOPIFY_TOKEN }}
+          SHOPIFY_API_KEY: ${{ secrets.SHOPIFY_API_KEY }}
+          SHOPIFY_API_SECRET: ${{ secrets.SHOPIFY_API_SECRET }}
+          SHOPIFY_LOCATION_ID: ${{ secrets.SHOPIFY_LOCATION_ID }}
+
+          ETSY_API_KEY: ${{ secrets.ETSY_API_KEY }}
+          ETSY_SHARED_SECRET: ${{ secrets.ETSY_SHARED_SECRET }}
+          ETSY_TOKEN: ${{ secrets.ETSY_TOKEN }}
+          ETSY_REFRESH_TOKEN: ${{ secrets.ETSY_REFRESH_TOKEN }}
+          ETSY_WEBHOOK_SECRET: ${{ secrets.ETSY_WEBHOOK_SECRET }}
+
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH || '/opt/shopify-etsy-connector' }}
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USERNAME || 'root' }}
+          key: ${{ secrets.VPS_SSH_KEY || secrets.SSH }}
+          passphrase: ${{ secrets.VPS_SSH_PASSPHRASE }}
+          port: ${{ secrets.VPS_PORT || 22 }}
+          timeout: 60s
+          envs: SYNC_ENABLED,SHOPIFY_STORE,SHOPIFY_TOKEN,SHOPIFY_API_KEY,SHOPIFY_API_SECRET,SHOPIFY_LOCATION_ID,ETSY_API_KEY,ETSY_SHARED_SECRET,ETSY_TOKEN,ETSY_REFRESH_TOKEN,ETSY_WEBHOOK_SECRET,DEPLOY_PATH
+          script: |
+            set -euo pipefail
+            cd "${DEPLOY_PATH}"
+
+            # New files are created 0600 — readable only by this user.
+            umask 077
+
+            # printf '%s' rather than a heredoc: no shell expansion, so a
+            # credential containing $ or ` is written literally.
+            {
+              printf 'SYNC_ENABLED=%s\n'        "${SYNC_ENABLED:-false}"
+              printf 'SHOPIFY_STORE=%s\n'       "${SHOPIFY_STORE:-}"
+              printf 'SHOPIFY_TOKEN=%s\n'       "${SHOPIFY_TOKEN:-}"
+              printf 'SHOPIFY_API_KEY=%s\n'     "${SHOPIFY_API_KEY:-}"
+              printf 'SHOPIFY_API_SECRET=%s\n'  "${SHOPIFY_API_SECRET:-}"
+              printf 'SHOPIFY_LOCATION_ID=%s\n' "${SHOPIFY_LOCATION_ID:-}"
+              printf 'ETSY_API_KEY=%s\n'        "${ETSY_API_KEY:-}"
+              printf 'ETSY_SHARED_SECRET=%s\n'  "${ETSY_SHARED_SECRET:-}"
+              printf 'ETSY_TOKEN=%s\n'          "${ETSY_TOKEN:-}"
+              printf 'ETSY_REFRESH_TOKEN=%s\n'  "${ETSY_REFRESH_TOKEN:-}"
+              printf 'ETSY_WEBHOOK_SECRET=%s\n' "${ETSY_WEBHOOK_SECRET:-}"
+              printf 'LOG_LEVEL=%s\n'           "info"
+            } > .env
+
+            chmod 600 .env
+            echo "Wrote .env with $(wc -l < .env) variables (values not shown)."
+
+            if [[ "${SYNC_ENABLED:-false}" == "true" ]]; then
+              echo "WARNING: SYNC_ENABLED is TRUE — this deployment will write to live shops."
+            else
+              echo "Shadow mode: the connector will log decisions and write nothing."
+            fi
+
+      - name: Deploy with Docker Compose
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USERNAME || 'root' }}
+          key: ${{ secrets.VPS_SSH_KEY || secrets.SSH }}
+          passphrase: ${{ secrets.VPS_SSH_PASSPHRASE }}
+          port: ${{ secrets.VPS_PORT || 22 }}
+          timeout: 60s
+          command_timeout: 30m
+          script: |
+            cd ${{ secrets.DEPLOY_PATH || '/opt/shopify-etsy-connector' }}
+
+            if docker compose version >/dev/null 2>&1; then
+              COMPOSE_CMD="docker compose"
+            elif command -v docker-compose >/dev/null 2>&1; then
+              COMPOSE_CMD="docker-compose"
+            else
+              echo "Neither 'docker compose' plugin nor 'docker-compose' binary is installed on VPS."
+              exit 1
+            fi
+
+            echo "Using compose command: ${COMPOSE_CMD}"
+
+            # Back up the database before swapping the image. WAL mode makes a
+            # plain copy safe even while the connector is running, and it costs
+            # almost nothing on a file this size.
+            if [[ -f data/connector.db ]]; then
+              cp data/connector.db "data/connector.db.backup-$(date +%Y%m%d-%H%M%S)"
+              # Keep the five most recent backups; delete the rest.
+              ls -1t data/connector.db.backup-* 2>/dev/null | tail -n +6 | xargs -r rm --
+              echo "Database backed up."
+            fi
+
+            ${COMPOSE_CMD} down || true
+            ${COMPOSE_CMD} up -d --build
+            ${COMPOSE_CMD} ps
+
+      # A container that starts is not the same as a connector that works.
+      - name: Verify the deployment is healthy
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USERNAME || 'root' }}
+          key: ${{ secrets.VPS_SSH_KEY || secrets.SSH }}
+          passphrase: ${{ secrets.VPS_SSH_PASSPHRASE }}
+          port: ${{ secrets.VPS_PORT || 22 }}
+          timeout: 120s
+          script: |
+            cd ${{ secrets.DEPLOY_PATH || '/opt/shopify-etsy-connector' }}
+
+            if docker compose version >/dev/null 2>&1; then
+              COMPOSE_CMD="docker compose"
+            else
+              COMPOSE_CMD="docker-compose"
+            fi
+
+            for attempt in {1..20}; do
+              if curl -sf http://127.0.0.1:3000/health > /tmp/health.json 2>/dev/null; then
+                echo "Connector is answering."
+                cat /tmp/health.json
+                echo
+
+                # The single most important line in this workflow. If a deploy
+                # ever turns writes on unintentionally, this is where you find
+                # out — while it is still one command to undo.
+                if grep -q '"syncEnabled":true' /tmp/health.json; then
+                  echo "NOTE: this deployment has writes ENABLED."
+                else
+                  echo "Confirmed: shadow mode, no writes."
+                fi
+                exit 0
+              fi
+              echo "Waiting for health check (attempt ${attempt}/20)..."
+              sleep 5
+            done
+
+            echo "Connector never became healthy. Recent logs:"
+            ${COMPOSE_CMD} logs --tail=80 app
+            exit 1

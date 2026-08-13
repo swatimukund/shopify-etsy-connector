@@ -1,0 +1,31 @@
+# Keep these out of the Docker build context.
+#
+# Beyond making builds faster, this is a safety boundary: anything copied into
+# an image is readable by anyone who can pull that image.
+
+node_modules
+dist
+
+# Secrets. .env is delivered to the VPS separately and mounted at runtime —
+# never baked into an image.
+.env
+.env.*
+!.env.example
+
+# The database is YOUR data and belongs on a mounted volume, not in an image.
+# It also contains order payloads in the events table.
+data
+*.db
+*.db-wal
+*.db-shm
+
+# OAuth state files, which hold short-lived secrets.
+.etsy-pkce.json
+.shopify-oauth.json
+
+.git
+.github
+.gitignore
+*.log
+.DS_Store
+postman
