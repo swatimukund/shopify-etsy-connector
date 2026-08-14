@@ -25,7 +25,18 @@ COPY package.json package-lock.json ./
 
 # `npm ci` installs exactly the lockfile, unlike `npm install` which may
 # resolve newer versions. A deploy should build the same tree every time.
-RUN npm ci
+#
+# --ignore-scripts is load-bearing, not a shortcut. better-sqlite3's install
+# script is `node-gyp rebuild`, which compiles SQLite from source and therefore
+# wants Python, make and g++ — none of which exist in a -slim image. But the
+# package already SHIPS prebuilt binaries in prebuilds/ (linux-x64, linux-arm64
+# and others), and that is what it loads at runtime. Compiling would produce a
+# binary identical in purpose to one already in the tarball, at the cost of a
+# much larger image and a far slower build.
+#
+# This is also exactly how it runs on a developer Mac, where npm's install
+# script gate blocks the same rebuild and the prebuild is used instead.
+RUN npm ci --ignore-scripts
 
 COPY tsconfig.json ./
 COPY src ./src
@@ -59,8 +70,21 @@ WORKDIR /app
 
 COPY package.json package-lock.json ./
 
-# Production dependencies only — no TypeScript, no tsx.
-RUN npm ci --omit=dev && npm cache clean --force
+# Production dependencies only — no TypeScript, no tsx. Same --ignore-scripts
+# reasoning as the builder stage.
+RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
+
+# Prove the native module actually loads before shipping the image.
+#
+# Skipping install scripts means trusting that a prebuilt binary exists for
+# this platform. If it ever does not, the failure would otherwise appear at
+# runtime — a container that starts, passes deploy, and then dies on the first
+# database call. This turns that into a build failure, which is much cheaper.
+RUN node --input-type=module -e "\
+  import Database from 'better-sqlite3'; \
+  const db = new Database(':memory:'); \
+  const { v } = db.prepare('SELECT sqlite_version() AS v').get(); \
+  console.log('better-sqlite3 loads correctly, SQLite ' + v);"
 
 COPY --from=builder /app/dist ./dist
 
