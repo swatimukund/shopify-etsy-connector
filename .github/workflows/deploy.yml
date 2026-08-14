@@ -125,10 +125,30 @@ jobs:
           port: ${{ secrets.VPS_PORT || 22 }}
           timeout: 60s
           script: |
+            set -euo pipefail
+            DEPLOY_DIR="${{ secrets.DEPLOY_PATH || '/opt/shopify-etsy-connector' }}"
+
             # data/ holds the SQLite database and must OUTLIVE every deploy.
             # Creating it here means the very first deploy has somewhere to put
             # it, and later deploys leave the existing one untouched.
-            mkdir -p ${{ secrets.DEPLOY_PATH || '/opt/shopify-etsy-connector' }}/data
+            mkdir -p "${DEPLOY_DIR}/data"
+
+            # OWNERSHIP MATTERS AND IS EASY TO MISS.
+            #
+            # The container runs as the unprivileged `node` user, UID 1000. A
+            # bind mount keeps the HOST directory's ownership — the Dockerfile's
+            # chown applies to the image layer, which the mount then covers over.
+            # So a root-owned data/ produces SQLITE_CANTOPEN on boot: the
+            # process starts, cannot create its database, and dies.
+            #
+            # 1000:1000 numerically, because the host may have no user named
+            # "node" and the container has no user matching the host's names.
+            chown -R 1000:1000 "${DEPLOY_DIR}/data" 2>/dev/null \
+              || sudo chown -R 1000:1000 "${DEPLOY_DIR}/data" \
+              || { echo "Could not chown data/ to UID 1000 — the container will not be able to write."; exit 1; }
+
+            echo "Data directory ready:"
+            ls -ld "${DEPLOY_DIR}/data"
 
       - name: Upload files to VPS
         uses: appleboy/scp-action@v0.1.7

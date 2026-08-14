@@ -35,6 +35,14 @@ services:
     volumes:
       # Persistent SQLite. Back this directory up — WAL mode means it is safe
       # to copy while the connector is running.
+      #
+      # This directory must be owned by UID 1000 on the host, because the
+      # container runs as the unprivileged `node` user. A bind mount keeps the
+      # HOST's ownership and covers over whatever the Dockerfile set, so a
+      # root-owned data/ gives SQLITE_CANTOPEN at boot. The deploy workflow
+      # chowns it; if you create it by hand, do the same:
+      #
+      #   mkdir -p data && chown -R 1000:1000 data
       - ./data:/data
 
     ports:
