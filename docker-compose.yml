@@ -45,11 +45,21 @@ services:
       #   mkdir -p data && chown -R 1000:1000 data
       - ./data:/data
 
+    networks:
+      # Nginx Proxy Manager's network. Joining it is what lets NPM resolve
+      # this service by its container name — the same way it reaches
+      # personal-agent. Without this NPM cannot see the container at all and
+      # every request returns 502.
+      - npm_default
+
     ports:
-      # Bound to localhost on the VPS, not 0.0.0.0, so the connector is not
-      # directly exposed to the internet. Put a reverse proxy (Caddy, nginx)
-      # in front to terminate TLS — webhooks require HTTPS, and channel
-      # credentials should never travel in the clear.
+      # Bound to LOCALHOST on the VPS, not 0.0.0.0, so this is not exposed to
+      # the internet — public access goes through NPM, which terminates TLS.
+      #
+      # Strictly this is redundant now that NPM reaches the container over the
+      # shared network. It is kept because it makes debugging over SSH easy
+      # (`curl 127.0.0.1:3000/health`) and a loopback binding carries no
+      # exposure of its own.
       - "127.0.0.1:3000:3000"
 
     # Survive a VPS reboot without you logging in to start it.
@@ -62,3 +72,11 @@ services:
         # otherwise fill the disk, which takes the whole box down.
         max-size: "10m"
         max-file: "3"
+
+networks:
+  # "external" means Compose expects this network to already exist and will not
+  # create or destroy it. That is correct here: the network belongs to Nginx
+  # Proxy Manager, and `docker compose down` on this project must never remove
+  # it — doing so would take every other proxied service offline with it.
+  npm_default:
+    external: true
