@@ -204,6 +204,15 @@ export const config = {
     port: int('PORT', 3000),
   },
 
+  /**
+   * The connector's public base URL, e.g. https://connector.example.com
+   *
+   * Used when registering webhooks so you do not have to retype it. A free
+   * cloudflared tunnel issues a NEW url on every restart, which is exactly the
+   * kind of thing worth keeping in one place.
+   */
+  publicUrl: optional('PUBLIC_URL').replace(/\/+$/, ''),
+
   dashboard: {
     /**
      * Password for the browser stock view at /.

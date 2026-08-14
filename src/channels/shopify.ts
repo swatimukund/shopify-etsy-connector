@@ -57,7 +57,7 @@ interface ThrottleStatus {
   restoreRate: number
 }
 
-interface GraphqlResponse<T> {
+export interface GraphqlResponse<T> {
   data?: T
   errors?: Array<{ message: string; extensions?: { code?: string } }>
   extensions?: { cost?: { throttleStatus?: ThrottleStatus } }
@@ -112,7 +112,10 @@ export interface ShopifyCatalogue {
  * THROTTLED is the one error worth retrying — the query was fine, the bucket
  * was empty.
  */
-async function graphql<T>(variables: Record<string, unknown>): Promise<GraphqlResponse<T>> {
+export async function shopifyGraphql<T>(
+  query: string,
+  variables: Record<string, unknown> = {},
+): Promise<GraphqlResponse<T>> {
   const url = `https://${config.shopify.store}/admin/api/${config.shopify.apiVersion}/graphql.json`
 
   for (let attempt = 1; attempt <= 5; attempt++) {
@@ -124,7 +127,7 @@ async function graphql<T>(variables: Record<string, unknown>): Promise<GraphqlRe
           'X-Shopify-Access-Token': config.shopify.token,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ query: QUERY, variables }),
+        body: JSON.stringify({ query, variables }),
       },
       { label: 'shopify graphql' },
     )
@@ -175,7 +178,7 @@ export async function fetchShopifyCatalogue(
     // Both annotations are load-bearing: `cursor` is assigned from this
     // response and also feeds the request, so without them TypeScript follows
     // the loop back to itself and fails with TS7022.
-    const body: GraphqlResponse<ProductsPage> = await graphql<ProductsPage>({ cursor })
+    const body: GraphqlResponse<ProductsPage> = await shopifyGraphql<ProductsPage>(QUERY, { cursor })
     const products: ProductsPage['products'] | undefined = body.data?.products
     if (!products) throw new Error('Shopify returned no products object')
 
