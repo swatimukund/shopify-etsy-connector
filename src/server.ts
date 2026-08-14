@@ -15,6 +15,7 @@ import type { FastifyInstance } from 'fastify'
 import { config, missingCredentials } from './config.js'
 import { getDb, pingDb } from './db/index.js'
 import { registerWebhookRoutes } from './routes/webhooks.js'
+import { registerDashboardRoutes } from './routes/dashboard.js'
 import { queueStats } from './services/queue.js'
 
 export function buildServer(): FastifyInstance {
@@ -118,6 +119,7 @@ export function buildServer(): FastifyInstance {
   })
 
   registerWebhookRoutes(app)
+  registerDashboardRoutes(app)
 
   return app
 }

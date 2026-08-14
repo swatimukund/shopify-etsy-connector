@@ -15,6 +15,7 @@
 
 import { config, etsyApiKeyHeader } from '../config.js'
 import { HttpError, requestJson, sleep } from '../lib/http.js'
+import { getEtsyAccessToken, invalidateEtsyToken } from '../services/etsy-token.js'
 
 /** Etsy's maximum page size for listings. */
 const PAGE_SIZE = 100
@@ -28,12 +29,14 @@ const PAGE_SIZE = 100
  */
 const PACE_MS = 120
 
-function headers(): Record<string, string> {
+async function headers(): Promise<Record<string, string>> {
   return {
     // Some Etsy apps need "keystring:shared_secret" here rather than the bare
     // keystring; config decides based on whether a secret is configured.
     'x-api-key': etsyApiKeyHeader(),
-    Authorization: `Bearer ${config.etsy.token}`,
+    // Refreshed automatically when it has expired, so a long-running process
+    // never has to be restarted just because an hour passed.
+    Authorization: `Bearer ${await getEtsyAccessToken()}`,
   }
 }
 
@@ -43,14 +46,34 @@ function headers(): Record<string, string> {
  * secret, since Etsy discards the dead Bearer header and falls back to
  * app-level auth before objecting to *that* credential.
  */
-async function get<T>(path: string, label: string): Promise<T> {
+async function get<T>(path: string, label: string, isRetry = false): Promise<T> {
   try {
-    return await requestJson<T>(`${config.etsy.baseUrl}${path}`, { headers: headers() }, { label })
+    return await requestJson<T>(
+      `${config.etsy.baseUrl}${path}`,
+      { headers: await headers() },
+      { label },
+    )
   } catch (err) {
+    // A token can expire mid-run — a full catalogue read takes minutes, and
+    // the hour can elapse partway. Refresh once and retry rather than failing
+    // work that was nearly done.
+    //
+    // Etsy answers 403 "Shared secret is required" for a rejected Bearer token
+    // as well as 401, because it falls back to app-level auth and then
+    // complains about THAT credential. Both mean "your token was not accepted".
+    const rejected =
+      err instanceof HttpError &&
+      (err.status === 401 || (err.status === 403 && err.body.includes('Shared secret')))
+
+    if (rejected && !isRetry && (config.etsy.refreshToken || config.etsy.token)) {
+      invalidateEtsyToken()
+      return get<T>(path, label, true)
+    }
+
     if (err instanceof HttpError && err.status === 401) {
       throw new Error(
-        'Etsy returned 401 — the access token has expired (they last 1 hour).\n' +
-          '  → npm run etsy:auth     then update ETSY_TOKEN in .env',
+        'Etsy returned 401 and refreshing did not help.\n' +
+          '  → npm run etsy:auth     then update ETSY_TOKEN / ETSY_REFRESH_TOKEN in .env',
       )
     }
     if (err instanceof HttpError && err.status === 403 && err.body.includes('Shared secret')) {

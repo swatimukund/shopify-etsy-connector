@@ -204,6 +204,20 @@ export const config = {
     port: int('PORT', 3000),
   },
 
+  dashboard: {
+    /**
+     * Password for the browser stock view at /.
+     *
+     * The webhook endpoints must be publicly reachable, so this host is on the
+     * internet — but your catalogue and stock levels should not be. Empty
+     * DISABLES the dashboard rather than opening it: the unconfigured state
+     * has to be the safe one, same as the kill switch.
+     *
+     * Generate one with:  openssl rand -base64 24
+     */
+    token: optional('DASHBOARD_TOKEN'),
+  },
+
   logLevel: str('LOG_LEVEL', 'info'),
 } as const
 
@@ -233,7 +247,15 @@ export function missingCredentials(): string[] {
   }
   if (!config.shopify.token) missing.push('SHOPIFY_TOKEN')
   if (!config.etsy.apiKey) missing.push('ETSY_API_KEY')
-  if (!config.etsy.token) missing.push('ETSY_TOKEN')
+
+  // A refresh token is not a substitute for an access token — it is better.
+  // Access tokens last an hour, so a deployed connector should hold a refresh
+  // token and mint its own; reporting ETSY_TOKEN as "missing" in that setup
+  // would flag the correct configuration as a problem.
+  if (!config.etsy.token && !config.etsy.refreshToken) {
+    missing.push('ETSY_TOKEN or ETSY_REFRESH_TOKEN')
+  }
+
   return missing
 }
 

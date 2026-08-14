@@ -187,6 +187,8 @@ jobs:
           ETSY_REFRESH_TOKEN: ${{ secrets.ETSY_REFRESH_TOKEN }}
           ETSY_WEBHOOK_SECRET: ${{ secrets.ETSY_WEBHOOK_SECRET }}
 
+          DASHBOARD_TOKEN: ${{ secrets.DASHBOARD_TOKEN }}
+
           DEPLOY_PATH: ${{ secrets.DEPLOY_PATH || '/opt/shopify-etsy-connector' }}
         with:
           host: ${{ secrets.VPS_HOST }}
@@ -195,7 +197,7 @@ jobs:
           passphrase: ${{ secrets.VPS_SSH_PASSPHRASE }}
           port: ${{ secrets.VPS_PORT || 22 }}
           timeout: 60s
-          envs: SYNC_ENABLED,SHOPIFY_STORE,SHOPIFY_TOKEN,SHOPIFY_API_KEY,SHOPIFY_API_SECRET,SHOPIFY_LOCATION_ID,ETSY_API_KEY,ETSY_SHARED_SECRET,ETSY_TOKEN,ETSY_REFRESH_TOKEN,ETSY_WEBHOOK_SECRET,DEPLOY_PATH
+          envs: SYNC_ENABLED,SHOPIFY_STORE,SHOPIFY_TOKEN,SHOPIFY_API_KEY,SHOPIFY_API_SECRET,SHOPIFY_LOCATION_ID,ETSY_API_KEY,ETSY_SHARED_SECRET,ETSY_TOKEN,ETSY_REFRESH_TOKEN,ETSY_WEBHOOK_SECRET,DASHBOARD_TOKEN,DEPLOY_PATH
           script: |
             set -euo pipefail
             cd "${DEPLOY_PATH}"
@@ -217,6 +219,7 @@ jobs:
               printf 'ETSY_TOKEN=%s\n'          "${ETSY_TOKEN:-}"
               printf 'ETSY_REFRESH_TOKEN=%s\n'  "${ETSY_REFRESH_TOKEN:-}"
               printf 'ETSY_WEBHOOK_SECRET=%s\n' "${ETSY_WEBHOOK_SECRET:-}"
+              printf 'DASHBOARD_TOKEN=%s\n'     "${DASHBOARD_TOKEN:-}"
               printf 'LOG_LEVEL=%s\n'           "info"
             } > .env
 

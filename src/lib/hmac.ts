@@ -30,7 +30,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto'
  * attacker can reconstruct a valid signature one character at a time. This
  * always examines every byte.
  */
-function safeEqual(a: string, b: string): boolean {
+export function safeEqual(a: string, b: string): boolean {
   const bufferA = Buffer.from(a, 'utf8')
   const bufferB = Buffer.from(b, 'utf8')
   // Length is not secret, and timingSafeEqual throws on a mismatch.
