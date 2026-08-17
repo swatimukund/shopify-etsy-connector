@@ -21,7 +21,8 @@
     "list:etsy": "tsx src/scripts/list-etsy.ts",
     "map:skus": "tsx src/scripts/map-skus.ts",
     "webhooks": "tsx src/scripts/register-webhooks.ts",
-    "seed:stock": "tsx src/scripts/seed-stock.ts"
+    "seed:stock": "tsx src/scripts/seed-stock.ts",
+    "webhook:test": "tsx src/scripts/send-test-webhook.ts"
   },
   "dependencies": {
     "better-sqlite3": "^13.0.3",
