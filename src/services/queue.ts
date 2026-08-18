@@ -26,6 +26,8 @@
 import { config } from '../config.js'
 import { getDb } from '../db/index.js'
 import { logSync, type Channel } from './store.js'
+import { writeShopifyInventory } from '../channels/shopify-writer.js'
+import { writeEtsyInventory } from '../channels/etsy-writer.js'
 
 /** Attempts before a job is given up on and moved to dead_letter. */
 const MAX_ATTEMPTS = 5
@@ -187,14 +189,52 @@ async function processJob(job: Job): Promise<void> {
     return
   }
 
-  // ---- Phase 4/5 writers go here -------------------------------------------
-  // if (job.channel === 'shopify') await writeShopifyInventory(job)
-  // else                          await writeEtsyInventory(job)
-  // --------------------------------------------------------------------------
+  // Live mode. Both writers check the allowlist themselves and report a gated
+  // write as `skipped` rather than throwing — "not permitted yet" is a normal
+  // outcome during Phase 4, not a failure to retry five times.
+  const result =
+    job.channel === 'shopify'
+      ? await writeShopifyInventory(job.sku, job.target_quantity)
+      : await writeEtsyInventory(job.sku, job.target_quantity, (body) =>
+          // The Etsy PUT replaces the whole listing inventory, so the exact
+          // body is recorded before it is sent. If a listing is ever damaged,
+          // this is the evidence of what did it.
+          logSync({
+            sku: job.sku,
+            channel: 'etsy',
+            intendedQuantity: job.target_quantity,
+            result: 'ok',
+            detail: `PUT body: ${body.slice(0, 900)}`,
+          }),
+        )
 
-  // Until those exist, a live-mode job must not be quietly marked done — that
-  // would claim a write happened when nothing was sent.
-  failJob(job, 'SYNC_ENABLED is true but no channel writer exists yet (Phase 4/5)')
+  if (result.skipped) {
+    logSync({
+      sku: job.sku,
+      channel: job.channel,
+      intendedQuantity: job.target_quantity,
+      result: 'skipped',
+      detail: result.detail,
+    })
+    completeJob(job.id)
+    return
+  }
+
+  if (!result.ok) {
+    // A refusal from the channel is worth retrying: it may be a transient
+    // rate limit or a momentary outage.
+    failJob(job, result.detail)
+    return
+  }
+
+  logSync({
+    sku: job.sku,
+    channel: job.channel,
+    intendedQuantity: job.target_quantity,
+    result: 'ok',
+    detail: result.detail,
+  })
+  completeJob(job.id)
 }
 
 export interface Worker {

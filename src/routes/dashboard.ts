@@ -24,6 +24,8 @@ import { config } from '../config.js'
 import { fetchShopifyCatalogue } from '../channels/shopify.js'
 import { fetchEtsyCatalogue } from '../channels/etsy.js'
 import { getDb } from '../db/index.js'
+import { queueStats } from '../services/queue.js'
+import { getLastSweep } from '../services/reconcile.js'
 import { safeEqual } from '../lib/hmac.js'
 
 /** Returns true when the request may proceed; otherwise replies and returns false. */
@@ -87,6 +89,68 @@ export function registerDashboardRoutes(app: FastifyInstance): void {
   app.get('/', async (request, reply) => {
     if (!authorise(request, reply)) return
     return reply.type('text/html; charset=utf-8').send(PAGE)
+  })
+
+
+  /**
+   * GET /status — the operator's page.
+   *
+   * /health answers "is it running". This answers "is it RIGHT": what it
+   * decided recently, what is stuck, and where the channels disagree.
+   *
+   * Behind the same password as the dashboard, since it exposes SKUs and
+   * quantities.
+   */
+  app.get('/status', async (request, reply) => {
+    if (!authorise(request, reply)) return
+
+    const db = getDb()
+
+    const recent = db
+      .prepare(
+        `SELECT created_at, sku, channel, intended_quantity, result, detail
+           FROM sync_log ORDER BY id DESC LIMIT 25`,
+      )
+      .all()
+
+    const unresolved = db
+      .prepare(
+        `SELECT id, sku, channel, target_quantity, last_error, created_at
+           FROM dead_letter WHERE resolved_at IS NULL ORDER BY id DESC`,
+      )
+      .all()
+
+    // A row with received_at but no processed_at means the connector died
+    // mid-event — worth surfacing, because nothing else will tell you.
+    const unfinished = db
+      .prepare(`SELECT event_id, channel, received_at FROM events WHERE processed_at IS NULL`)
+      .all()
+
+    const byResult = db
+      .prepare(`SELECT result, COUNT(*) AS n FROM sync_log GROUP BY result`)
+      .all() as Array<{ result: string; n: number }>
+
+    const sweep = getLastSweep()
+
+    return {
+      mode: config.syncEnabled ? 'LIVE — writes enabled' : 'shadow — no writes',
+      allowlist: config.allowlistSkus.length > 0 ? config.allowlistSkus : '(empty — nothing may be written)',
+      queue: queueStats(),
+      syncLogTotals: Object.fromEntries(byResult.map((row) => [row.result, row.n])),
+      reconciliation: sweep
+        ? {
+            ranAt: sweep.ranAt,
+            checked: sweep.checked,
+            mismatches: sweep.drift.length,
+            drift: sweep.drift,
+            errors: sweep.errors,
+          }
+        : 'no sweep has run yet',
+      // The things that need a human.
+      deadLetter: unresolved,
+      unfinishedEvents: unfinished,
+      recentDecisions: recent,
+    }
   })
 
   app.get('/api/catalogue/shopify', async (request, reply) => {

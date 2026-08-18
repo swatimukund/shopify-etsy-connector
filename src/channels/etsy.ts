@@ -46,11 +46,23 @@ async function headers(): Promise<Record<string, string>> {
  * secret, since Etsy discards the dead Bearer header and falls back to
  * app-level auth before objecting to *that* credential.
  */
-async function get<T>(path: string, label: string, isRetry = false): Promise<T> {
+/**
+ * Any Etsy call, with token refresh and error translation.
+ *
+ * Exported so the Phase 5 writer gets the identical handling — a PUT is just
+ * as likely to meet an expired token as a GET, and duplicating this logic is
+ * how the two drift apart.
+ */
+export async function etsyRequest<T>(
+  path: string,
+  label: string,
+  init: RequestInit = {},
+  isRetry = false,
+): Promise<T> {
   try {
     return await requestJson<T>(
       `${config.etsy.baseUrl}${path}`,
-      { headers: await headers() },
+      { ...init, headers: { ...(await headers()), ...(init.headers ?? {}) } },
       { label },
     )
   } catch (err) {
@@ -67,7 +79,7 @@ async function get<T>(path: string, label: string, isRetry = false): Promise<T> 
 
     if (rejected && !isRetry && (config.etsy.refreshToken || config.etsy.token)) {
       invalidateEtsyToken()
-      return get<T>(path, label, true)
+      return etsyRequest<T>(path, label, init, true)
     }
 
     if (err instanceof HttpError && err.status === 401) {
@@ -96,6 +108,11 @@ async function get<T>(path: string, label: string, isRetry = false): Promise<T> 
     }
     throw err
   }
+}
+
+/** Convenience wrapper for the many read-only calls. */
+async function get<T>(path: string, label: string): Promise<T> {
+  return etsyRequest<T>(path, label)
 }
 
 interface MeResponse {
@@ -144,6 +161,48 @@ export interface EtsyCatalogue {
  * /users/me is the direct route but does not always include shop_id, so fall
  * back to listing the user's shops. Both require the shops_r scope.
  */
+/** Cached: the shop id never changes, and the poller asks on every tick. */
+let cachedShopId: number | null = null
+
+export async function getEtsyShopId(): Promise<number> {
+  if (cachedShopId === null) cachedShopId = await resolveShopId()
+  return cachedShopId
+}
+
+export interface EtsyTransaction {
+  listing_id?: number
+  product_id?: number
+  sku?: string | null
+  quantity?: number
+  title?: string
+}
+
+export interface EtsyReceipt {
+  receipt_id: number
+  created_timestamp?: number
+  status?: string
+  is_paid?: boolean
+  transactions?: EtsyTransaction[]
+}
+
+/**
+ * The most recent orders.
+ *
+ * Newest first, which is what the poller wants: it only cares about what has
+ * happened since it last looked, and anything older has already been recorded
+ * in the events table.
+ *
+ * Requires the transactions_r scope.
+ */
+export async function fetchRecentReceipts(limit = 25): Promise<EtsyReceipt[]> {
+  const shopId = await getEtsyShopId()
+  const page = await get<{ count: number; results: EtsyReceipt[] }>(
+    `/shops/${shopId}/receipts?limit=${limit}&sort_on=created&sort_order=desc`,
+    'etsy receipts',
+  )
+  return page.results ?? []
+}
+
 async function resolveShopId(): Promise<number> {
   const me = await get<MeResponse>('/users/me', 'etsy /users/me')
   if (me.shop_id) return me.shop_id

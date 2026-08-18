@@ -17,6 +17,8 @@ import { runMigrations } from './db/migrate.js'
 import { closeDb } from './db/index.js'
 import { buildServer } from './server.js'
 import { startWorker } from './services/queue.js'
+import { startEtsyPoller } from './services/etsy-poller.js'
+import { startReconciliation } from './services/reconcile.js'
 
 /**
  * Print the startup banner.
@@ -82,6 +84,18 @@ async function main(): Promise<void> {
   // fix, so this is started once here and nowhere else.
   const worker = startWorker((message) => app.log.warn(message))
 
+  // Flow A. Etsy publishes no webhooks, so its sales are only noticed by
+  // asking. Skipped entirely without credentials, so a half-configured
+  // connector does not log a failure every minute.
+  const etsyConfigured = Boolean(config.etsy.apiKey && (config.etsy.token || config.etsy.refreshToken))
+  const poller = etsyConfigured ? startEtsyPoller((message) => app.log.info(message)) : null
+  if (!etsyConfigured) {
+    console.log('  Etsy poller: NOT started (no Etsy credentials) — Etsy sales will go unnoticed.')
+  }
+
+  // Flow C. The safety net that catches everything the other two miss.
+  const sweeper = startReconciliation((message) => app.log.info(message))
+
   // ---------------------------------------------------------------------------
   // Graceful shutdown.
   //
@@ -104,6 +118,8 @@ async function main(): Promise<void> {
       // Stop claiming new jobs before closing the database underneath the
       // worker. Anything still pending survives in SQLite for the next boot.
       worker.stop()
+      poller?.stop()
+      sweeper.stop()
       await app.close()
       closeDb()
       console.log('  Server closed, database checkpointed. Bye.\n')

@@ -211,6 +211,26 @@ export const config = {
    * cloudflared tunnel issues a NEW url on every restart, which is exactly the
    * kind of thing worth keeping in one place.
    */
+  /**
+   * SKUs allowed to receive REAL writes, comma separated.
+   *
+   * The second gate, and the more important one during Phase 4. SYNC_ENABLED
+   * is all-or-nothing; this narrows the blast radius to SKUs you have chosen
+   * deliberately, so the first real write happens on one low-value listing
+   * rather than your whole catalogue.
+   *
+   * EMPTY MEANS NOTHING IS WRITTEN, even with SYNC_ENABLED=true. An empty
+   * allowlist is not "allow everything" — that reading would turn a
+   * half-finished configuration into a live sync.
+   *
+   * Set to "*" to deliberately allow every mapped SKU. That is a decision
+   * worth having to type.
+   */
+  allowlistSkus: optional('ALLOWLIST_SKUS')
+    .split(',')
+    .map((sku) => sku.trim())
+    .filter(Boolean),
+
   publicUrl: optional('PUBLIC_URL').replace(/\/+$/, ''),
 
   dashboard: {
@@ -239,6 +259,30 @@ export const config = {
  * app that accepts the compound form accepts it everywhere — while the bare
  * form fails on apps that want both.
  */
+/**
+ * May the connector write this SKU to a channel right now?
+ *
+ * BOTH gates must open. syncEnabled is the master switch; the allowlist is the
+ * blast radius. Every channel writer calls this before touching an API, and it
+ * is the single place that decision lives — fifteen writers each checking two
+ * booleans is fifteen chances to get it subtly wrong.
+ */
+export function isWriteAllowed(sku: string): { allowed: boolean; reason: string } {
+  if (!config.syncEnabled) {
+    return { allowed: false, reason: 'SYNC_ENABLED is false (shadow mode)' }
+  }
+  if (config.allowlistSkus.length === 0) {
+    return { allowed: false, reason: 'ALLOWLIST_SKUS is empty — no SKU is permitted' }
+  }
+  if (config.allowlistSkus.includes('*')) {
+    return { allowed: true, reason: 'allowlist is *' }
+  }
+  if (!config.allowlistSkus.includes(sku)) {
+    return { allowed: false, reason: `${sku} is not in ALLOWLIST_SKUS` }
+  }
+  return { allowed: true, reason: 'allowed' }
+}
+
 export function etsyApiKeyHeader(): string {
   return config.etsy.sharedSecret
     ? `${config.etsy.apiKey}:${config.etsy.sharedSecret}`

@@ -22,7 +22,9 @@
     "map:skus": "tsx src/scripts/map-skus.ts",
     "webhooks": "tsx src/scripts/register-webhooks.ts",
     "seed:stock": "tsx src/scripts/seed-stock.ts",
-    "webhook:test": "tsx src/scripts/send-test-webhook.ts"
+    "webhook:test": "tsx src/scripts/send-test-webhook.ts",
+    "poll:etsy": "tsx src/scripts/poll-etsy.ts",
+    "reconcile": "tsx src/scripts/reconcile.ts"
   },
   "dependencies": {
     "better-sqlite3": "^13.0.3",
