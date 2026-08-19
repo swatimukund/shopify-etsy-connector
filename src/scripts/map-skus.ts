@@ -222,10 +222,48 @@ async function main(): Promise<void> {
 
   writeAll(matched)
 
-  const total = (db.prepare('SELECT COUNT(*) AS n FROM sku_map').get() as { n: number }).n
+  // ---------------------------------------------------------------------------
+  // Retire mappings whose SKU is no longer matched on both channels.
+  //
+  // A listing that is deactivated, sold out or deleted leaves its sku_map row
+  // behind. Left active, a later sale on the OTHER channel would queue a write
+  // to something that no longer exists — a failed job and a dead_letter row in
+  // live mode, and a misleading log line even in shadow.
+  //
+  // active = 0 rather than DELETE, which is exactly what that column is for:
+  // the SKU stops being acted on but its history survives, and re-listing the
+  // item revives the row on the next run instead of losing the ids.
+  // ---------------------------------------------------------------------------
+  const matchedSkus = new Set(matched.map((pair) => pair.sku))
+
+  const stale = (
+    db.prepare(`SELECT sku FROM sku_map WHERE active = 1`).all() as Array<{ sku: string }>
+  )
+    .map((row) => row.sku)
+    .filter((sku) => !matchedSkus.has(sku))
+
+  if (stale.length > 0) {
+    const retire = db.prepare(
+      `UPDATE sku_map SET active = 0, updated_at = datetime('now') WHERE sku = ?`,
+    )
+    const retireAll = db.transaction((skus: string[]) => {
+      for (const sku of skus) retire.run(sku)
+    })
+    retireAll(stale)
+
+    console.log('')
+    console.log(`  Retired ${stale.length} mapping(s) no longer matched on both channels:`)
+    console.log(renderTable(stale.map((sku) => ({ sku, action: 'active → 0' }))))
+    console.log('    History kept. Re-listing the item revives the row on the next run.')
+  }
+
+  const total = (
+    db.prepare('SELECT COUNT(*) AS n FROM sku_map WHERE active = 1').get() as { n: number }
+  ).n
 
   console.log('')
-  console.log(`  Wrote ${matched.length} mapping(s). sku_map now holds ${total} row(s).`)
+  console.log('')
+  console.log(`  Wrote ${matched.length} mapping(s). sku_map now holds ${total} active row(s).`)
   console.log('  Inspect anytime with: npm run db:inspect')
   console.log('')
 }
