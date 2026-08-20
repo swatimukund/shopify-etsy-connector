@@ -121,15 +121,31 @@ export async function reconcileOnce(log: (message: string) => void = () => {}): 
       if (quantity !== expected) {
         result.drift.push({ sku, channel, master: expected, channelQuantity: quantity })
 
-        // Recorded in the same audit trail as everything else, so one table
-        // answers "what did the connector know, and when".
-        logSync({
-          sku,
-          channel,
-          intendedQuantity: expected,
-          result: 'error',
-          detail: `DRIFT: ${channel} has ${quantity}, master says ${expected}`,
-        })
+        const detail = `DRIFT: ${channel} has ${quantity}, master says ${expected}`
+
+        // Log a drift only when it is NEW or has CHANGED.
+        //
+        // The sweep runs every 15 minutes, and drift usually persists until a
+        // human fixes it — so logging unconditionally produced 57 identical
+        // rows for one unresolved problem overnight. That buries the entries
+        // that matter in exactly the table you read to decide whether the
+        // connector is behaving.
+        //
+        // Comparing against the last recorded drift for this sku+channel means
+        // one row when it appears, another if the numbers move, and nothing
+        // while it simply persists. The condition is still visible every
+        // sweep via /status, which reports current state rather than history.
+        const previous = getDb()
+          .prepare(
+            `SELECT detail FROM sync_log
+              WHERE sku = ? AND channel = ? AND detail LIKE 'DRIFT:%'
+              ORDER BY id DESC LIMIT 1`,
+          )
+          .get(sku, channel) as { detail: string } | undefined
+
+        if (previous?.detail !== detail) {
+          logSync({ sku, channel, intendedQuantity: expected, result: 'error', detail })
+        }
       }
     }
   }
