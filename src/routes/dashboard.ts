@@ -237,6 +237,11 @@ export function registerDashboardRoutes(app: FastifyInstance): void {
       // clock, which may differ from the server's.
       serverTime: new Date().toISOString(),
 
+      // Lets the page distinguish "has not run yet" from "has stopped". Both
+      // look like a null timestamp; only uptime separates them, and without it
+      // every deploy shows two red tiles for fifteen minutes.
+      uptimeSeconds: Math.round(process.uptime()),
+
       mode: {
         syncEnabled: config.syncEnabled,
         label: config.syncEnabled ? 'LIVE — writes enabled' : 'shadow — no writes',
@@ -490,6 +495,10 @@ function status(kind, word) {
   return '<span class="st ' + kind + '"><span class="ic">' + icon + '</span>' + word + '</span>'
 }
 
+function loopWord(kind) {
+  return { good: 'running', warn: 'late', crit: 'stopped', info: 'starting' }[kind]
+}
+
 function tile(name, value, note) {
   return '<div class="tile"><div class="name">' + name + '</div>' +
          '<div class="val">' + value + '</div>' +
@@ -497,8 +506,10 @@ function tile(name, value, note) {
 }
 
 /** Freshness thresholds per loop, in seconds. */
-function freshness(sec, goodUnder, warnUnder) {
-  if (sec === null) return 'crit'
+function freshness(sec, goodUnder, warnUnder, uptime, firstRunAfter) {
+  // Never run, but the connector has not been up long enough for it to have
+  // run yet — that is starting up, not broken.
+  if (sec === null) return uptime < firstRunAfter + 60 ? 'info' : 'crit'
   if (sec <= goodUnder) return 'good'
   if (sec <= warnUnder) return 'warn'
   return 'crit'
@@ -527,9 +538,9 @@ async function loadOverview() {
   const shopSec = agoSeconds(d.events.shopifyLast, now)
 
   // Etsy polls every 60s; two missed cycles is a warning.
-  const pollKind = freshness(pollSec, 150, 600)
+  const pollKind = freshness(pollSec, 150, 600, d.uptimeSeconds, 60)
   // The sweep runs every 15 min; allow one missed cycle before alarming.
-  const reconKind = freshness(reconSec, 1200, 2400)
+  const reconKind = freshness(reconSec, 1200, 2400, d.uptimeSeconds, 900)
 
   const wh = d.webhook || {}
   const whKind = wh.registered === true ? 'good' : wh.registered === false ? 'crit' : 'warn'
@@ -545,9 +556,9 @@ async function loadOverview() {
          wh.callbackUrl ? esc(wh.callbackUrl.replace(/^https:///, '')) : (wh.error ? 'check failed' : '')) +
     tile('Last Shopify order', human(shopSec),
          d.events.shopifyCount + ' received all time') +
-    tile('Etsy poller', status(pollKind, pollKind === 'good' ? 'running' : pollKind === 'warn' ? 'late' : 'stopped'),
+    tile('Etsy poller', status(pollKind, loopWord(pollKind)),
          'last pass ' + human(pollSec) + ' · every 60s') +
-    tile('Reconciliation', status(reconKind, reconKind === 'good' ? 'running' : reconKind === 'warn' ? 'late' : 'stopped'),
+    tile('Reconciliation', status(reconKind, loopWord(reconKind)),
          'last sweep ' + human(reconSec) + ' · every 15m') +
     tile('Queue worker', status(queueKind, queueWord),
          (q.pending || 0) + ' pending · ' + (q.done || 0) + ' done · ' + (q.failed || 0) + ' failed') +
