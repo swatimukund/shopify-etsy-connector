@@ -223,8 +223,21 @@ export function registerDashboardRoutes(app: FastifyInstance): void {
     const one = <T>(sql: string, ...args: unknown[]): T =>
       db.prepare(sql).get(...args) as T
 
+    // Real orders and test ones are counted apart. Both a synthetic webhook
+    // from webhook:test and a Shopify test-mode order carry test:true, and
+    // showing them together makes "last order 13d ago" read as a real sale
+    // that never happened.
     const shopifyEvents = one<{ n: number; last: string | null }>(
-      `SELECT COUNT(*) AS n, MAX(received_at) AS last FROM events WHERE channel = 'shopify'`,
+      `SELECT COUNT(*) AS n, MAX(received_at) AS last
+         FROM events
+        WHERE channel = 'shopify'
+          AND COALESCE(json_extract(payload, '$.test'), 0) NOT IN (1, 'true')`,
+    )
+    const shopifyTests = one<{ n: number; last: string | null }>(
+      `SELECT COUNT(*) AS n, MAX(received_at) AS last
+         FROM events
+        WHERE channel = 'shopify'
+          AND COALESCE(json_extract(payload, '$.test'), 0) IN (1, 'true')`,
     )
     const etsyEvents = one<{ n: number; last: string | null }>(
       `SELECT COUNT(*) AS n, MAX(received_at) AS last FROM events WHERE channel = 'etsy'`,
@@ -258,6 +271,8 @@ export function registerDashboardRoutes(app: FastifyInstance): void {
       events: {
         shopifyCount: shopifyEvents.n,
         shopifyLast: shopifyEvents.last,
+        shopifyTestCount: shopifyTests.n,
+        shopifyTestLast: shopifyTests.last,
         etsyCount: etsyEvents.n,
         etsyLast: etsyEvents.last,
         unfinished: one<{ n: number }>(
@@ -554,8 +569,10 @@ async function loadOverview() {
   $('health').innerHTML =
     tile('Shopify webhook', status(whKind, whWord),
          wh.callbackUrl ? esc(String(wh.callbackUrl).split('://').pop()) : (wh.error ? 'check failed' : '')) +
-    tile('Last Shopify order', human(shopSec),
-         d.events.shopifyCount + ' received all time') +
+    tile('Last real Shopify order',
+         d.events.shopifyCount ? human(shopSec) : status('info', 'none yet'),
+         d.events.shopifyCount + ' real · ' + d.events.shopifyTestCount + ' test' +
+           (d.events.shopifyTestCount ? ' (last ' + human(agoSeconds(d.events.shopifyTestLast, now)) + ')' : '')) +
     tile('Etsy poller', status(pollKind, loopWord(pollKind)),
          'last pass ' + human(pollSec) + ' · every 60s') +
     tile('Reconciliation', status(reconKind, loopWord(reconKind)),
