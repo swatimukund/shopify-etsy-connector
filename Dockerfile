@@ -17,6 +17,11 @@
 # ---------------------------------------------------------------------------
 FROM node:22-bookworm-slim AS builder
 
+# Labelled so deploy-time cleanup can target THIS project's old images only.
+# The VPS is shared with a dozen other services; an unscoped prune would
+# delete their leftovers too.
+LABEL app="shopify-etsy-connector"
+
 WORKDIR /app
 
 # Copy manifests first. Docker caches layers, so dependencies are only
@@ -49,6 +54,7 @@ RUN npm run build
 # Stage 2 — run
 # ---------------------------------------------------------------------------
 FROM node:22-bookworm-slim AS runner
+LABEL app="shopify-etsy-connector"
 
 # Production defaults. NODE_ENV also switches server.ts to raw JSON logging,
 # which is what a host's log collector wants.

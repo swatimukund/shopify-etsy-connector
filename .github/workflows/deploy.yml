@@ -276,6 +276,27 @@ jobs:
             ${COMPOSE_CMD} ps
 
       # A container that starts is not the same as a connector that works.
+      # Every deploy builds a new image and leaves the previous one untagged.
+      # Seventeen deploys had accumulated ~3 GB on a host that was 83% full.
+      #
+      # Scoped by label so only THIS project's leftovers go — the box runs a
+      # dozen unrelated services whose dangling images are not ours to delete.
+      # "until=24h" additionally spares anything built moments ago.
+      - name: Remove this project's old images
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USERNAME || 'root' }}
+          key: ${{ secrets.VPS_SSH_KEY || secrets.SSH }}
+          passphrase: ${{ secrets.VPS_SSH_PASSPHRASE }}
+          port: ${{ secrets.VPS_PORT || 22 }}
+          timeout: 60s
+          script: |
+            before=$(docker system df --format '{{.Reclaimable}}' | head -1)
+            docker image prune -f --filter "label=app=shopify-etsy-connector" --filter "until=24h" || true
+            echo "reclaimable before: ${before}"
+            docker system df | head -2
+
       - name: Verify the deployment is healthy
         uses: appleboy/ssh-action@v1.2.0
         with:
