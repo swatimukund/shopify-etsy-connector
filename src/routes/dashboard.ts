@@ -382,7 +382,7 @@ export function registerDashboardRoutes(app: FastifyInstance): void {
  * The two catalogue buttons stay manual: each hits a live API, and the Etsy
  * one takes a minute.
  */
-const PAGE = `<!doctype html>
+export const PAGE = `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -553,7 +553,7 @@ async function loadOverview() {
 
   $('health').innerHTML =
     tile('Shopify webhook', status(whKind, whWord),
-         wh.callbackUrl ? esc(wh.callbackUrl.replace(/^https:///, '')) : (wh.error ? 'check failed' : '')) +
+         wh.callbackUrl ? esc(String(wh.callbackUrl).split('://').pop()) : (wh.error ? 'check failed' : '')) +
     tile('Last Shopify order', human(shopSec),
          d.events.shopifyCount + ' received all time') +
     tile('Etsy poller', status(pollKind, loopWord(pollKind)),

@@ -24,7 +24,8 @@
     "seed:stock": "tsx src/scripts/seed-stock.ts",
     "webhook:test": "tsx src/scripts/send-test-webhook.ts",
     "poll:etsy": "tsx src/scripts/poll-etsy.ts",
-    "reconcile": "tsx src/scripts/reconcile.ts"
+    "reconcile": "tsx src/scripts/reconcile.ts",
+    "check:page": "tsx src/scripts/check-page.ts"
   },
   "dependencies": {
     "better-sqlite3": "^13.0.3",

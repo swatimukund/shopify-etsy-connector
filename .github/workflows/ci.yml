@@ -43,6 +43,14 @@ jobs:
       - name: Build
         run: npm run build
 
+      # The dashboard is one HTML string inside a TypeScript template literal,
+      # so tsc validates it as a string and never looks at the JavaScript
+      # inside. A backslash-eating template literal once shipped a page whose
+      # script could not parse at all — typecheck and build both passed, and
+      # the only symptom was a human opening it and seeing blank tiles.
+      - name: Dashboard script parses
+        run: npm run check:page
+
       # tsc compiles .ts and ignores everything else, so schema.sql only
       # reaches dist/ because the build script copies it. If that copy is ever
       # dropped, the server crashes on boot looking for its migrations — and
