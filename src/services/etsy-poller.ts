@@ -43,6 +43,13 @@ import { markEventProcessed, recordEvent } from './store.js'
  */
 export const DEFAULT_INTERVAL_MS = 60_000
 
+/** When the poller last completed a pass — proof of life for /health. */
+let lastPollAt: string | null = null
+
+export function getLastPollAt(): string | null {
+  return lastPollAt
+}
+
 export interface PollOutcome {
   receiptsSeen: number
   newReceipts: number
@@ -95,6 +102,7 @@ export async function pollEtsyOnce(log: (message: string) => void = () => {}): P
     }).n === 0
 
   if (isFirstRun && receipts.length > 0) {
+    lastPollAt = new Date().toISOString()
     outcome.baseline = true
     for (const receipt of receipts) {
       const eventId = `etsy:${receipt.receipt_id}`
@@ -147,6 +155,7 @@ export async function pollEtsyOnce(log: (message: string) => void = () => {}): P
     }
   }
 
+  lastPollAt = new Date().toISOString()
   return outcome
 }
 

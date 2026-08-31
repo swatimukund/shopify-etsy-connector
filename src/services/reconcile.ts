@@ -47,6 +47,19 @@ export interface SweepResult {
 /** Kept in memory so /status can show the last sweep without re-running one. */
 let lastSweep: SweepResult | null = null
 
+/**
+ * When the sweep last COMPLETED, drift or not.
+ *
+ * Distinct from lastSweep, which only tells you what the last run found. A
+ * silent connector and a dead one look identical without this: the sweep says
+ * nothing when everything agrees, which is most of the time.
+ */
+let lastSweepAt: string | null = null
+
+export function getLastSweepAt(): string | null {
+  return lastSweepAt
+}
+
 export function getLastSweep(): SweepResult | null {
   return lastSweep
 }
@@ -76,6 +89,7 @@ export async function reconcileOnce(log: (message: string) => void = () => {}): 
   if (master.size === 0) {
     log('reconcile: nothing mapped and seeded yet')
     lastSweep = result
+    lastSweepAt = new Date().toISOString()
     return result
   }
 
@@ -150,11 +164,13 @@ export async function reconcileOnce(log: (message: string) => void = () => {}): 
     }
   }
 
-  if (result.drift.length > 0) {
-    log(`reconcile: ${result.drift.length} mismatch(es) across ${result.checked} SKU(s)`)
-  }
-
   lastSweep = result
+  lastSweepAt = new Date().toISOString()
+
+  // A heartbeat even when nothing is wrong. 96 lines a day is a small price
+  // for being able to answer "is it still running?" from the logs alone.
+  log(`reconcile: ${result.checked} SKU(s) checked, ${result.drift.length} mismatch(es)`)
+
   return result
 }
 
