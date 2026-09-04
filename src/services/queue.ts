@@ -194,7 +194,11 @@ async function processJob(job: Job): Promise<void> {
   // outcome during Phase 4, not a failure to retry five times.
   const result =
     job.channel === 'shopify'
-      ? await writeShopifyInventory(job.sku, job.target_quantity)
+      ? // The job id is the idempotency key: stable across every retry of this
+        // job, distinct from every other write. If a retry follows a timeout
+        // where the first attempt may already have landed, Shopify returns that
+        // original result instead of applying the change twice.
+        await writeShopifyInventory(job.sku, job.target_quantity, `job-${job.id}`)
       : await writeEtsyInventory(job.sku, job.target_quantity, (body) =>
           // The Etsy PUT replaces the whole listing inventory, so the exact
           // body is recorded before it is sent. If a listing is ever damaged,

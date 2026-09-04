@@ -28,6 +28,7 @@
  * and it is why the retry must re-read rather than reuse a cached number.
  */
 
+import { randomUUID } from 'node:crypto'
 import { config, isWriteAllowed } from '../config.js'
 import { shopifyGraphql } from './shopify.js'
 import { findMappingBySku } from '../services/store.js'
@@ -42,9 +43,22 @@ query CurrentQuantity($id: ID!, $loc: ID!) {
   }
 }`
 
+/**
+ * @idempotent is REQUIRED on this mutation, and is more than a formality.
+ *
+ * Reuse the same key and Shopify returns the ORIGINAL result rather than
+ * applying the change again. That is precisely what a retry after a network
+ * timeout needs: when you cannot tell whether the first attempt landed, asking
+ * again with the same key is guaranteed safe.
+ *
+ * So the key must be stable across retries of one logical write, and different
+ * between distinct writes — which is why the caller supplies it. The queue
+ * passes its job id; the job survives restarts, so even a retry days later
+ * carries the same key.
+ */
 const SET_MUTATION = `
-mutation SetInventory($input: InventorySetQuantitiesInput!) {
-  inventorySetQuantities(input: $input) {
+mutation SetInventory($input: InventorySetQuantitiesInput!, $key: String!) {
+  inventorySetQuantities(input: $input) @idempotent(key: $key) {
     inventoryAdjustmentGroup {
       createdAt
       reason
@@ -68,7 +82,12 @@ export interface WriteResult {
  * outcome, not an error, and the queue should record it as such rather than
  * retrying it five times.
  */
-export async function writeShopifyInventory(sku: string, quantity: number): Promise<WriteResult> {
+export async function writeShopifyInventory(
+  sku: string,
+  quantity: number,
+  /** Stable across retries of the same logical write. See SET_MUTATION above. */
+  idempotencyKey: string = randomUUID(),
+): Promise<WriteResult> {
   const gate = isWriteAllowed(sku)
   if (!gate.allowed) {
     return { ok: false, skipped: true, detail: `not written — ${gate.reason}` }
@@ -129,6 +148,7 @@ export async function writeShopifyInventory(sku: string, quantity: number): Prom
       userErrors: Array<{ field: string[] | null; message: string }>
     }
   }>(SET_MUTATION, {
+    key: idempotencyKey,
     input: {
       name: 'available',
       reason: 'correction',
