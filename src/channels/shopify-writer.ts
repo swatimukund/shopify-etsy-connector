@@ -80,10 +80,20 @@ export async function writeShopifyInventory(sku: string, quantity: number): Prom
     input: {
       name: 'available',
       reason: 'correction',
-      // "Set it to this, whatever it is now." Without this flag Shopify wants
-      // the quantity you believe is current and refuses if it has changed —
-      // useful for optimistic locking, wrong for a master-wins connector.
-      ignoreCompareQuantity: true,
+      // "Set it to this, whatever it is now."
+      //
+      // Each quantity item may carry an optional changeFromQuantity, which
+      // makes the write conditional: Shopify refuses if the current value is
+      // not what you claim. That is optimistic locking — useful when the
+      // caller's number is a guess, wrong for a master-wins connector whose
+      // whole design is that IT holds the truth.
+      //
+      // Omitting it is therefore deliberate, and is what makes the write
+      // unconditional and idempotent.
+      //
+      // An earlier version passed ignoreCompareQuantity: true, which the API
+      // rejected outright — that field does not exist on this input. It was
+      // caught by write:test before a real sale ever depended on it.
       quantities: [
         {
           inventoryItemId: `gid://shopify/InventoryItem/${mapping.shopify_inventory_item_id}`,
