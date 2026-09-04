@@ -1,10 +1,9 @@
 /**
- * channels/shopify-writer.ts — Phase 4. The first code that can change a
- * real shop.
+ * channels/shopify-writer.ts — Phase 4. The code that can change a real shop.
  *
  * TWO GATES, BOTH CLOSED BY DEFAULT
  *
- * Nothing here runs unless SYNC_ENABLED is true AND the SKU appears in
+ * Nothing here runs unless SYNC_ENABLED is true AND the SKU is permitted by
  * ALLOWLIST_SKUS. Both are checked by isWriteAllowed() in config.ts, so the
  * decision lives in one place rather than being re-derived here.
  *
@@ -15,13 +14,33 @@
  * answer, and after a network timeout you frequently cannot tell whether the
  * first attempt was applied.
  *
- * Shopify's `inventorySetQuantities` with `ignoreCompareQuantity: true` is
- * exactly that — "make it this number", regardless of what is there now.
+ * WHY IT READS BEFORE WRITING — AND WHY THAT IS NOT A CONTRADICTION
+ *
+ * Shopify's inventorySetQuantities REQUIRES changeFromQuantity: you must state
+ * the value you believe is current, and it refuses if reality has moved. So a
+ * read is mandatory, not optional.
+ *
+ * This does not reintroduce the delta problem. We still send an ABSOLUTE
+ * target computed from our own master; the read only supplies the "expected
+ * before" value. If someone edits the quantity between our read and our write,
+ * Shopify rejects the write rather than silently clobbering their change — the
+ * job then retries with a fresh read and converges. That is a safety feature,
+ * and it is why the retry must re-read rather than reuse a cached number.
  */
 
 import { config, isWriteAllowed } from '../config.js'
 import { shopifyGraphql } from './shopify.js'
 import { findMappingBySku } from '../services/store.js'
+
+/** What Shopify currently believes, which the mutation demands we state. */
+const READ_QUERY = `
+query CurrentQuantity($id: ID!, $loc: ID!) {
+  inventoryItem(id: $id) {
+    inventoryLevel(locationId: $loc) {
+      quantities(names: ["available"]) { name quantity }
+    }
+  }
+}`
 
 const SET_MUTATION = `
 mutation SetInventory($input: InventorySetQuantitiesInput!) {
@@ -37,7 +56,7 @@ mutation SetInventory($input: InventorySetQuantitiesInput!) {
 
 export interface WriteResult {
   ok: boolean
-  /** True when the write was deliberately not attempted (gated). */
+  /** True when the write was deliberately not attempted (gated or unmappable). */
   skipped: boolean
   detail: string
 }
@@ -46,8 +65,8 @@ export interface WriteResult {
  * Set a SKU's quantity in Shopify.
  *
  * Returns rather than throws for a gated write: "not allowed yet" is a normal
- * outcome in shadow mode, not an error, and the queue should record it as
- * such rather than retrying it five times.
+ * outcome, not an error, and the queue should record it as such rather than
+ * retrying it five times.
  */
 export async function writeShopifyInventory(sku: string, quantity: number): Promise<WriteResult> {
   const gate = isWriteAllowed(sku)
@@ -71,6 +90,39 @@ export async function writeShopifyInventory(sku: string, quantity: number): Prom
     }
   }
 
+  const inventoryItemId = `gid://shopify/InventoryItem/${mapping.shopify_inventory_item_id}`
+  const locationGid = `gid://shopify/Location/${locationId}`
+
+  // ---- 1. What does Shopify think right now? -------------------------------
+  const read = await shopifyGraphql<{
+    inventoryItem: {
+      inventoryLevel: { quantities: Array<{ name: string; quantity: number }> } | null
+    } | null
+  }>(READ_QUERY, { id: inventoryItemId, loc: locationGid })
+
+  const level = read.data?.inventoryItem?.inventoryLevel
+  if (!level) {
+    // The item is not stocked at this location at all. Writing would be
+    // guessing at which location was meant.
+    return {
+      ok: false,
+      skipped: true,
+      detail: `${sku} has no inventory level at location ${locationId}`,
+    }
+  }
+
+  const currentQuantity = level.quantities.find((q) => q.name === 'available')?.quantity
+  if (currentQuantity === undefined) {
+    return { ok: false, skipped: true, detail: `${sku}: Shopify returned no "available" quantity` }
+  }
+
+  // Nothing to do. Worth short-circuiting: it saves an API call and keeps the
+  // shop's inventory history free of no-op adjustments.
+  if (currentQuantity === quantity) {
+    return { ok: true, skipped: false, detail: `shopify ${sku} already ${quantity} — no change needed` }
+  }
+
+  // ---- 2. Set it ------------------------------------------------------------
   const body = await shopifyGraphql<{
     inventorySetQuantities: {
       inventoryAdjustmentGroup: { reason?: string } | null
@@ -80,25 +132,15 @@ export async function writeShopifyInventory(sku: string, quantity: number): Prom
     input: {
       name: 'available',
       reason: 'correction',
-      // "Set it to this, whatever it is now."
-      //
-      // Each quantity item may carry an optional changeFromQuantity, which
-      // makes the write conditional: Shopify refuses if the current value is
-      // not what you claim. That is optimistic locking — useful when the
-      // caller's number is a guess, wrong for a master-wins connector whose
-      // whole design is that IT holds the truth.
-      //
-      // Omitting it is therefore deliberate, and is what makes the write
-      // unconditional and idempotent.
-      //
-      // An earlier version passed ignoreCompareQuantity: true, which the API
-      // rejected outright — that field does not exist on this input. It was
-      // caught by write:test before a real sale ever depended on it.
       quantities: [
         {
-          inventoryItemId: `gid://shopify/InventoryItem/${mapping.shopify_inventory_item_id}`,
-          locationId: `gid://shopify/Location/${locationId}`,
+          inventoryItemId,
+          locationId: locationGid,
           quantity,
+          // Mandatory. Says "I believe it is currently this" — Shopify refuses
+          // if that is no longer true, which prevents us overwriting a change
+          // made between the read above and this write.
+          changeFromQuantity: currentQuantity,
         },
       ],
     },
@@ -115,5 +157,9 @@ export async function writeShopifyInventory(sku: string, quantity: number): Prom
     }
   }
 
-  return { ok: true, skipped: false, detail: `set shopify ${sku} to ${quantity}` }
+  return {
+    ok: true,
+    skipped: false,
+    detail: `set shopify ${sku} to ${quantity} (was ${currentQuantity})`,
+  }
 }
