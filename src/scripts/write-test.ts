@@ -188,11 +188,25 @@ async function main(): Promise<void> {
     const after = (await fetchShopifyCatalogue()).variants.find((v) => v.sku === sku)
     console.log(`  Shopify now has       : ${after?.quantity ?? 'unknown'}`)
     console.log('')
-    console.log(
-      after?.quantity === before?.quantity
-        ? '  ✓ Write executed and the quantity is unchanged — the path works.'
-        : '  ⚠ The quantity MOVED. That was not supposed to happen — investigate.',
-    )
+
+    // BE HONEST ABOUT WHAT WAS ACTUALLY EXERCISED.
+    //
+    // The writer short-circuits when the value already matches, which saves a
+    // call and keeps the shop's inventory history clean — but it means the
+    // MUTATION never ran. Reporting that as "the write path works" would claim
+    // more than was tested, and this script exists precisely to stop untested
+    // paths reaching a real sale.
+    if (result.detail.includes('already')) {
+      console.log('  ~ Read path, credentials, ids and gates all verified.')
+      console.log('    The MUTATION was not exercised — the quantity already matched,')
+      console.log('    so the writer short-circuited before calling it.')
+      console.log('    To exercise the mutation, use a SKU whose Shopify quantity')
+      console.log('    differs from the master, on an item that is not purchasable.')
+    } else if (after?.quantity === quantity) {
+      console.log('  ✓ MUTATION EXECUTED and Shopify now holds the intended value.')
+    } else {
+      console.log('  ⚠ Write reported success but Shopify does not show the value — investigate.')
+    }
   }
   console.log('')
 }
