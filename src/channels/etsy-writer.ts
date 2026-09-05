@@ -42,6 +42,14 @@ interface RawOffering {
   quantity: number
   is_enabled: boolean
   price: RawPrice | number
+  /**
+   * Etsy's processing/readiness profile for this offering.
+   *
+   * Required on every offering in the PUT — omit it and Etsy rejects the whole
+   * request with "All offerings need readiness state". It is easy to miss
+   * because nothing about a quantity update suggests it is involved.
+   */
+  readiness_state_id?: number
 }
 
 interface RawPropertyValue {
@@ -65,6 +73,8 @@ interface RawInventory {
   price_on_property?: number[]
   quantity_on_property?: number[]
   sku_on_property?: number[]
+  /** Which properties readiness varies on. Dropped = structure changed. */
+  readiness_state_on_property?: number[]
 }
 
 /**
@@ -108,6 +118,10 @@ export function buildInventoryUpdate(
           // keeps exactly what it had.
           quantity: isTarget ? newQuantity : offering.quantity,
           is_enabled: offering.is_enabled,
+          // Mandatory. Etsy rejects the entire request without it.
+          ...(offering.readiness_state_id !== undefined
+            ? { readiness_state_id: offering.readiness_state_id }
+            : {}),
         }
       })
 
@@ -135,6 +149,7 @@ export function buildInventoryUpdate(
       price_on_property: current.price_on_property ?? [],
       quantity_on_property: current.quantity_on_property ?? [],
       sku_on_property: current.sku_on_property ?? [],
+      readiness_state_on_property: current.readiness_state_on_property ?? [],
     },
     changed,
   }

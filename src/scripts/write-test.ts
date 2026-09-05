@@ -85,6 +85,10 @@ function verifyEtsyRebuild(current: any, rebuilt: any, productId: number, quanti
         `offering ${j} price unchanged (${priceBefore} → ${offAfter.price})`,
       )
       say(offAfter.is_enabled === offBefore.is_enabled, `offering ${j} is_enabled preserved`)
+      say(
+        offAfter.readiness_state_id === offBefore.readiness_state_id,
+        `offering ${j} readiness_state_id preserved (${offAfter.readiness_state_id})`,
+      )
 
       const isTarget = before.product_id === productId
       const expected = isTarget ? quantity : offBefore.quantity
@@ -98,6 +102,11 @@ function verifyEtsyRebuild(current: any, rebuilt: any, productId: number, quanti
   say(
     JSON.stringify(rebuilt.price_on_property) === JSON.stringify(current.price_on_property ?? []),
     'price_on_property preserved',
+  )
+  say(
+    JSON.stringify(rebuilt.readiness_state_on_property) ===
+      JSON.stringify(current.readiness_state_on_property ?? []),
+    'readiness_state_on_property preserved',
   )
   return ok
 }
