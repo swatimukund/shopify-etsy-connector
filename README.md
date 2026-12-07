@@ -2,8 +2,8 @@
 
 Keeps stock in step across two shops that sell the same one-of-a-kind items.
 
-**Status: shadow mode.** It computes and logs every decision and writes to
-neither channel. Nothing has been sold through it yet.
+**Status: live.** Writes are enabled (`SYNC_ENABLED=true`) and the first real
+sale — on Etsy — has gone through it.
 
 ---
 
@@ -52,13 +52,16 @@ edits in either admin, and bugs in this codebase.
 
 ## Current state
 
+As of 2026-12-07, from `/health`:
+
 | | |
 |---|---|
+| Mode | **Live** — writes enabled |
 | Mapped SKUs | 25 of 25 Etsy listings (was 6 of 29 before catalogue cleanup) |
 | Master seeded | 25 |
-| Drift | 0 |
-| Real sales processed | **0** |
-| Live writes ever executed | **0** |
+| Real sales processed | **1** (Etsy) |
+| Queue | 2 jobs done, 0 pending, 0 failed, 0 dead letters |
+| Uptime | ~52 days without a restart |
 | Deployed | VPS behind Nginx Proxy Manager, `connector.anmious.cloud` |
 | Resource use | 28 MiB RAM, 0.18% CPU, 1 MB database |
 | Running cost | $0 — every API used is free at this volume |
@@ -72,7 +75,7 @@ edits in either admin, and bugs in this codebase.
 | `src/server.ts` | Fastify app; preserves the **raw body** for HMAC |
 | `src/db/schema.sql` | All six tables — the shape of the system |
 | `src/channels/shopify.ts` / `etsy.ts` | Catalogue readers (pagination, backoff) |
-| `src/channels/*-writer.ts` | Phase 4/5 writers, gated, never yet run live |
+| `src/channels/*-writer.ts` | Channel writers, behind both gates |
 | `src/services/apply-sale.ts` | The shared engine both flows call |
 | `src/services/queue.ts` | Durable serial queue + worker, retry, dead-letter |
 | `src/services/etsy-poller.ts` | Flow A |
@@ -92,6 +95,7 @@ npm run reconcile                # one sweep by hand
 npm run poll:etsy                # one Etsy poll by hand
 npm run webhooks -- list         # Shopify webhook subscriptions
 npm run webhook:test -- A-4990   # signed fake order — touches no channel
+npm run write:test -- A-4990     # write the quantity a SKU already has (Etsy: add --channel etsy, --send to PUT)
 npm run etsy:refresh -- --write  # new Etsy access token
 npm run check:page               # dashboard's inline JS actually parses
 ```
@@ -130,7 +134,17 @@ not refreshing. Etsy also needs `shops_r`, which the original plan omitted.
 **Etsy's update is a full-object PUT.** Anything omitted is *deleted* from a live
 listing. Price comes back as `{amount, divisor}` and must be sent as a float.
 
+**Etsy's PUT silently requires `readiness_state`.** Every offering's
+`readiness_state_id` and the top-level `readiness_state_on_property` must be sent
+back, though nothing about a quantity change suggests it.
+
 **Shopify GraphQL returns HTTP 200 on failure**, with the problem in `errors`.
+
+**Shopify inventory writes are compare-and-set.** `inventorySetQuantities` needs
+`changeFromQuantity` — the value you believe is current — so the writer reads
+first, and a retry must re-read rather than reuse a cached number. The mutation
+also requires `@idempotent(key:)`; the queue passes its job id so a retry
+returns the original result instead of applying twice.
 
 **Register webhooks via the API, not the admin UI** — UI-created ones are signed
 with a different secret and every delivery would fail verification.
@@ -149,18 +163,22 @@ and shipped a page whose script could not parse. `npm run check:page` guards it.
 
 Proven: signature verification, idempotency, the queue with retry and
 dead-lettering, both write gates, the Etsy PUT rebuild, reconciliation (it found
-two real mismatches), and the Etsy poller replayed against a **real receipt**.
+two real mismatches), and **Flow A end to end** — a real Etsy sale was picked up
+by the poller and its Shopify write completed with nothing failed or
+dead-lettered.
 
 Not proven: that Shopify can actually **deliver** a webhook to the VPS (DNS →
-TLS → proxy → subscription), and that a live write works — nothing has ever been
-written to a channel.
+TLS → proxy → subscription). Flow B has only seen `webhook:test`'s synthetic
+order, so the first real Shopify sale is still the first real test of it.
 
 ## Next steps
 
-1. **Draft order on a throwaway product** — the only untested link, costs nothing
-2. Watch `sync_log` through real sales; compare its decisions against your own
-3. Go live on one low-value SKU: set `ALLOWLIST_SKUS`, then `SYNC_ENABLED=true`
-4. Widen gradually
-
-Still open: database backup (`events` and `sync_log` cannot be rebuilt from the
-channels), and alerting so a dead-letter row finds you rather than the reverse.
+1. **Watch the first real Shopify sale** on the dashboard — or place a draft
+   order on a throwaway product to prove Flow B without waiting for one
+2. **Check `ALLOWLIST_SKUS` covers every mapped SKU.** A SKU missing from it is
+   silently not synced, even with the kill switch on
+3. **Alerting**, so a dead-letter row or a stalled loop finds you rather than
+   the reverse
+4. **Off-host database backup.** The deploy keeps five copies, but only at
+   deploy time and on the same VPS; `events` and `sync_log` cannot be rebuilt
+   from the channels
