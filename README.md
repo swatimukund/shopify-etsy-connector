@@ -5,6 +5,9 @@ Keeps stock in step across two shops that sell the same one-of-a-kind items.
 **Status: live.** Writes are enabled (`SYNC_ENABLED=true`) and the first real
 sale — on Etsy — has gone through it.
 
+The story behind it — the problem, the decisions and what went wrong on the way
+to live — is in [docs/CASE-STUDY.md](docs/CASE-STUDY.md).
+
 ---
 
 ## The problem
